@@ -485,6 +485,7 @@ private final class MicGenerationContext: PooledBufferGeneration, @unchecked Sen
     let id: Int
     let converter: AVAudioConverter
     let monoSourceFormat: AVAudioFormat
+    let sourceFormat: AVAudioFormat
     let bufferPool: PCMBufferPool
     var lastEndHostTimeNs: UInt64 = 0
 
@@ -492,6 +493,7 @@ private final class MicGenerationContext: PooledBufferGeneration, @unchecked Sen
         self.id = id
         self.converter = converter
         self.monoSourceFormat = monoSourceFormat
+        self.sourceFormat = sourceFormat
         let poolCap = min(
             PCMBufferPool.defaultMaxPooledCapacity,
             max(4096, AVAudioFrameCount(ceil(sourceFormat.sampleRate * 0.1)))
@@ -505,6 +507,8 @@ private final class InputConsumedFlag: @unchecked Sendable {
 }
 
 final class MicCapture: @unchecked Sendable {
+    static let recoveryRetryDelays: [TimeInterval] = [0.25, 0.45, 0.65, 0.85, 1.05, 1.25]
+
     private let onSamples: @Sendable ([Float], UInt64) -> Void
     private let onLevel: @Sendable (Double) -> Void
     private let onGap: @Sendable (Double, Double, String) -> Void
@@ -515,6 +519,7 @@ final class MicCapture: @unchecked Sendable {
 
     private let lifecycleQueue = DispatchQueue(label: "io.github.nolinsun.meeting.mic.lifecycle")
     private let processingQueue = DispatchQueue(label: "io.github.nolinsun.meeting.mic.processing")
+    private let listenerQueue = DispatchQueue(label: "io.github.nolinsun.meeting.mic.listener")
     private let stateLock = NSLock()
 
     private var engine: AVAudioEngine?
@@ -525,7 +530,11 @@ final class MicCapture: @unchecked Sendable {
     private let captureQueue = AudioCaptureQueue<MicGenerationContext>(capacity: 256)
     private var isRunning = false
     private var isReconfiguring = false
+    private var reconfigureSeq: UInt64 = 0
+    private var pendingDebounceResets: Int = 0
     private var configObserver: NSObjectProtocol?
+    private var inputDeviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var activeInputDeviceID: AudioDeviceID?
     private var smoothedLevel: Double = 0.0
     private var reportedFirstHostTime = false
 
@@ -565,9 +574,15 @@ final class MicCapture: @unchecked Sendable {
             captureQueue.clear()
             do {
                 try startEngineOnLifecycleQueue()
+                installInputDeviceListenerOnLifecycleQueue()
                 return Self.defaultInputDeviceName()
             } catch {
                 isRunning = false
+                isReconfiguring = false
+                reconfigureSeq = 0
+                pendingDebounceResets = 0
+                activeInputDeviceID = nil
+                removeInputDeviceListenerOnLifecycleQueue()
                 cleanupEngineOnLifecycleQueue()
                 throw error
             }
@@ -578,6 +593,10 @@ final class MicCapture: @unchecked Sendable {
         let flushGen: MicGenerationContext? = lifecycleQueue.sync {
             isRunning = false
             isReconfiguring = false
+            reconfigureSeq = 0
+            pendingDebounceResets = 0
+            activeInputDeviceID = nil
+            removeInputDeviceListenerOnLifecycleQueue()
             if let observer = configObserver {
                 NotificationCenter.default.removeObserver(observer)
                 configObserver = nil
@@ -661,6 +680,7 @@ final class MicCapture: @unchecked Sendable {
 
         newEngine.prepare()
         try newEngine.start()
+        self.activeInputDeviceID = Self.defaultInputDeviceID()
         onDeviceChanged(Self.defaultInputDeviceName())
     }
 
@@ -689,6 +709,10 @@ final class MicCapture: @unchecked Sendable {
     }
 
     private func enqueueInputBuffer(_ buffer: AVAudioPCMBuffer, generation: MicGenerationContext, hostTimeNs: UInt64) {
+        guard Self.formatsMatchForCopy(buffer.format, generation.sourceFormat) else {
+            handleConfigurationChange()
+            return
+        }
         guard let copy = copyPCMBuffer(buffer, pool: generation.bufferPool) else { return }
         if captureQueue.enqueueAudio(copy, generation: generation, hostTimeNs: hostTimeNs) {
             processingQueue.async { [weak self] in
@@ -800,10 +824,66 @@ final class MicCapture: @unchecked Sendable {
         conv.reset()
     }
 
+    private func installInputDeviceListenerOnLifecycleQueue() {
+        guard inputDeviceListenerBlock == nil else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.lifecycleQueue.async { [weak self] in
+                guard let self, self.isRunning else { return }
+                let newID = Self.defaultInputDeviceID()
+                if self.activeInputDeviceID == nil || newID != self.activeInputDeviceID {
+                    self.handleConfigurationChange()
+                }
+            }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            listenerQueue,
+            block
+        )
+        if status == noErr {
+            inputDeviceListenerBlock = block
+        } else {
+            onError("注册默认输入设备变更监听失败 (OSStatus=\(status))")
+        }
+    }
+
+    private func removeInputDeviceListenerOnLifecycleQueue() {
+        guard let block = inputDeviceListenerBlock else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            listenerQueue,
+            block
+        )
+        if status == noErr || status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
+            inputDeviceListenerBlock = nil
+        } else {
+            onError("移除默认输入设备监听失败 (OSStatus=\(status))")
+        }
+    }
+
     private func handleConfigurationChange() {
         lifecycleQueue.async { [weak self] in
-            guard let self, self.isRunning, !self.isReconfiguring else { return }
+            guard let self, self.isRunning else { return }
+            self.reconfigureSeq &+= 1
+            if self.isReconfiguring {
+                return
+            }
             self.isReconfiguring = true
+            self.pendingDebounceResets = 0
+            let seq = self.reconfigureSeq
             let gapStartUptime = ProcessInfo.processInfo.systemUptime
             let prevGen = self.activeGeneration
             self.cleanupEngineOnLifecycleQueue()
@@ -812,29 +892,55 @@ final class MicCapture: @unchecked Sendable {
                 self.enqueueFlushGeneration(prevGen)
             }
 
-            self.attemptRestartOnLifecycleQueue(gapStartUptime: gapStartUptime, attempt: 1)
+            self.attemptRestartOnLifecycleQueue(
+                gapStartUptime: gapStartUptime,
+                attemptIndex: 0,
+                observedSeq: seq
+            )
         }
     }
 
-    private func attemptRestartOnLifecycleQueue(gapStartUptime: Double, attempt: Int) {
-        let delay: TimeInterval = attempt == 1 ? 0.25 : 0.50
+    private func attemptRestartOnLifecycleQueue(
+        gapStartUptime: Double,
+        attemptIndex: Int,
+        observedSeq: UInt64
+    ) {
+        let delay = Self.recoveryRetryDelays[min(attemptIndex, Self.recoveryRetryDelays.count - 1)]
         lifecycleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             guard self.isRunning else {
                 self.isReconfiguring = false
                 return
             }
+            if self.reconfigureSeq != observedSeq && self.pendingDebounceResets < 3 {
+                self.pendingDebounceResets += 1
+                self.attemptRestartOnLifecycleQueue(
+                    gapStartUptime: gapStartUptime,
+                    attemptIndex: 0,
+                    observedSeq: self.reconfigureSeq
+                )
+                return
+            }
+            let seqAtAttempt = self.reconfigureSeq
             do {
                 try self.startEngineOnLifecycleQueue()
                 self.isReconfiguring = false
+                self.pendingDebounceResets = 0
                 let gapEndUptime = ProcessInfo.processInfo.systemUptime
                 self.onGap(gapStartUptime, gapEndUptime, "audio_device_changed")
             } catch {
-                if attempt < 2 {
-                    self.attemptRestartOnLifecycleQueue(gapStartUptime: gapStartUptime, attempt: attempt + 1)
+                if attemptIndex + 1 < Self.recoveryRetryDelays.count {
+                    self.attemptRestartOnLifecycleQueue(
+                        gapStartUptime: gapStartUptime,
+                        attemptIndex: attemptIndex + 1,
+                        observedSeq: seqAtAttempt
+                    )
                 } else {
                     self.isReconfiguring = false
+                    self.pendingDebounceResets = 0
                     self.isRunning = false
+                    self.activeInputDeviceID = nil
+                    self.removeInputDeviceListenerOnLifecycleQueue()
                     let gapEndUptime = ProcessInfo.processInfo.systemUptime
                     self.onGap(gapStartUptime, gapEndUptime, "audio_device_lost")
                     self.onFatalError("音频设备切换后恢复采集失败: \(error.localizedDescription)")
@@ -843,19 +949,34 @@ final class MicCapture: @unchecked Sendable {
         }
     }
 
+    static func formatsMatchForCopy(_ lhs: AVAudioFormat, _ rhs: AVAudioFormat) -> Bool {
+        abs(lhs.sampleRate - rhs.sampleRate) < 1.0 &&
+        lhs.channelCount == rhs.channelCount &&
+        lhs.commonFormat == rhs.commonFormat &&
+        lhs.isInterleaved == rhs.isInterleaved
+    }
+
     private func copyPCMBuffer(_ src: AVAudioPCMBuffer, pool: PCMBufferPool) -> AVAudioPCMBuffer? {
         guard src.frameLength > 0, let copy = pool.checkout(frameCount: src.frameLength) else {
             return nil
         }
         let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: src.audioBufferList))
         let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-        let count = min(srcList.count, dstList.count)
-        for i in 0..<count {
-            if let sData = srcList[i].mData, let dData = dstList[i].mData {
-                let bytes = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
-                memcpy(dData, sData, bytes)
-                dstList[i].mDataByteSize = UInt32(bytes)
+        guard srcList.count == dstList.count else {
+            pool.recycle(copy)
+            return nil
+        }
+        for i in 0..<srcList.count {
+            guard let sData = srcList[i].mData,
+                  let dData = dstList[i].mData,
+                  Int(srcList[i].mDataByteSize) <= Int(dstList[i].mDataByteSize)
+            else {
+                pool.recycle(copy)
+                return nil
             }
+            let bytes = Int(srcList[i].mDataByteSize)
+            memcpy(dData, sData, bytes)
+            dstList[i].mDataByteSize = UInt32(bytes)
         }
         return copy
     }
@@ -884,8 +1005,8 @@ final class MicCapture: @unchecked Sendable {
         }
     }
 
-    static func defaultInputDeviceName() -> String? {
-        var deviceID = AudioDeviceID(0)
+    static func defaultInputDeviceID() -> AudioDeviceID? {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
@@ -900,7 +1021,12 @@ final class MicCapture: @unchecked Sendable {
             &size,
             &deviceID
         )
-        guard status == noErr, deviceID != 0 else { return nil }
+        guard status == noErr, deviceID != AudioObjectID(kAudioObjectUnknown), deviceID != 0 else { return nil }
+        return deviceID
+    }
+
+    static func defaultInputDeviceName() -> String? {
+        guard let deviceID = defaultInputDeviceID() else { return nil }
 
         var name: Unmanaged<CFString>?
         var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -1225,6 +1351,35 @@ final class MicCapture: @unchecked Sendable {
               abs(tsKeep - 42.5) < 0.001
         else {
             throw NSError(domain: "MicCaptureSelfTest", code: -23, userInfo: [NSLocalizedDescriptionKey: "Control-heavy queue failed to preserve control + incoming audio"])
+        }
+
+        // 9. Recovery retry schedule budget + format-mismatch copy protection.
+        let micRetryBudget = MicCapture.recoveryRetryDelays.reduce(0, +)
+        guard MicCapture.recoveryRetryDelays.count >= 5, micRetryBudget >= 4.0 else {
+            throw NSError(domain: "MicCaptureSelfTest", code: -29, userInfo: [NSLocalizedDescriptionKey: "Insufficient MicCapture retry budget: \(micRetryBudget)"])
+        }
+        guard let fmt16 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let mismatchBuf = AVAudioPCMBuffer(pcmFormat: fmt16, frameCapacity: 1600)
+        else {
+            throw NSError(domain: "MicCaptureSelfTest", code: -30, userInfo: [NSLocalizedDescriptionKey: "16k mismatch format alloc failed"])
+        }
+        mismatchBuf.frameLength = 1600
+        let mismatchCollector = Collector()
+        let mismatchCap = MicCapture(
+            onSamples: { samples, _ in mismatchCollector.append(samples) },
+            onLevel: { _ in },
+            onGap: { _, _, _ in },
+            onError: { _ in },
+            onFatalError: { _ in },
+            onDeviceChanged: { _ in }
+        )
+        let mismatchGen = MicGenerationContext(id: 999, converter: conv, monoSourceFormat: mono48Format, sourceFormat: mono48Format)
+        mismatchCap.enqueueInputBuffer(mismatchBuf, generation: mismatchGen, hostTimeNs: 0)
+        mismatchCap.processingQueue.sync { mismatchCap.drainQueue() }
+        guard mismatchCollector.all().isEmpty,
+              !MicCapture.formatsMatchForCopy(fmt16, mono48Format)
+        else {
+            throw NSError(domain: "MicCaptureSelfTest", code: -31, userInfo: [NSLocalizedDescriptionKey: "Mismatched 16kHz buffer was not rejected by 48kHz MicGenerationContext"])
         }
     }
 }

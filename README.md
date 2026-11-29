@@ -1,138 +1,157 @@
 # Meeting Notes
 
-**简体中文** | [English](README.en.md)
+**English** | [简体中文](README.zh-CN.md)
 
-> 面向 **Google Antigravity** 的本地会议录制、双轨说话人时间线与结构化 Markdown 会议纪要插件（MCP App + Skill + Native Swift Recorder）。
+> A local **macOS** meeting recorder, dual-track speaker timeline generator, and structured Markdown meeting notes plugin (MCP App + Skill + Native Swift Recorder) for **Google Antigravity**.
 
 > [!IMPORTANT]
-> **音频录制仅支持 macOS 14.2+（macOS Only）**
-> 本项目底层音频采集深度依赖 **macOS Core Audio Process Tap**、**AVFoundation** 与 **Swift**（`MeetingRecorder.app`）。在 Windows 或 Linux 上可安全启动 MCP Server 并浏览/搜索已有历史纪要与逐字稿，界面会提示「仅支持 macOS」，不会崩溃；**本地实时录音与原音采集需要 macOS 14.2+ 与 Xcode Command Line Tools**。
+> **macOS 14.2+ Required for Audio Recording**
+> Dual-track system audio and microphone capture relies directly on **macOS Core Audio Process Tap**, **AVFoundation**, and **Swift** (`MeetingRecorder.app`). Windows and Linux can still run the MCP server safely to browse, search, edit, and organize existing meeting notes and transcripts (showing a clear macOS-only banner for recording), while **audio capture requires macOS 14.2+ and Xcode Command Line Tools**.
 
 ---
 
-## 环境要求（Requirements）
+## UI Preview
 
-- **操作系统（录音功能）**：macOS 14.2（Sonoma）或更高版本
-- **编译工具链**：Xcode Command Line Tools（`xcode-select --install`，含 Swift 与 `cc` / `codesign`）
-- **运行时**：Node.js 22+
-- **宿主客户端**：Google Antigravity（支持插件、MCP Apps 侧边栏与 Skills）
+> Sample screenshots below use synthetic placeholder data to illustrate the live recorder and structured meeting notes views.
 
----
-
-## 核心特性
-
-- **零预编译未签名二进制（Marketplace Ready / 方案 B）**：
-  - 插件分发包（`npm run build:plugin`）仅包含前端单页 HTML（`plugin/ui/app.html`）、可执行 MCP Server（`plugin/scripts/meeting-mcp-server.mjs`）、Skill 与可读 Swift/C 源码（`plugin/sources/`），**不随包分发未签名 `.app` 或 `.node` 二进制**。
-  - 首次在 macOS 侧边栏使用时，点击 **Initialize Local Recorder（初始化本机录音组件）**，插件会在 `${PLUGIN_DATA}/bin/` 中本机编译并签名 `MeetingRecorder.app`（及可选原生安全文件模块 `safe_openat.node`），彻底避免跨机 Gatekeeper 拦截与签名失效。
-  - 内置纯 Node.js 安全降级实现，即使未编译 `safe_openat.node` 或运行在非 macOS 环境也能安全启动与防符号链接读写。
-- **双语切换与快捷管理**：
-  - 顶栏提供 **EN / 中** 切换按钮（默认英文 `en`），偏好持久化保存在服务端 `settings.json`。
-  - 录制页「最近录制（Recent Recordings）」列表中，每条记录的 **View Details（查看详情）** 后紧邻 **Delete（删除）** 按钮，需二次点击 **Confirm Delete（确认删除）** 后执行，防止误删。
-- **双轨 / 单轨高质量录制与说话人时间线**：
-  - **双轨模式（`dual`）**：同步采集全局系统音频（对方）与本地麦克风（我方），兼容 Zoom、Google Meet、Teams、飞书、腾讯会议及浏览器会议；生成混音（`mix_*.m4a`）、分轨（`mic_*.m4a`、`remote_*.m4a`）和说话人时间线（`timelines/chunk_*.json`）。
-  - **仅麦克风模式（`mic`）**：适用于线下沟通或个人语音速记。
-- **后台独立守护与断点续转**：
-  - `MeetingRecorder.app` 独立常驻运行，支持 5 分钟滚动切片、音频设备切换自动重连与缺口（`gaps`）记录、合盖休眠安全封包。
-  - 一键在新独立会话触发 `meeting-notes` 技能按片转写，超过 4 片自动启用只读子 Agent 分组并发转写并在主 Agent 串行校验汇总。
-- **完整 GFM Markdown 渲染与原音频留存策略**：
-  - 内置 XSS 安全的 GitHub 风格 Markdown 渲染器，支持 Alerts、行动项表格、任务清单、代码块与深浅色自适应。
-  - 支持「永久保留（手动清理）」「生成纪要后自动清理」「保留 7 天」三种策略；所有数据默认保存在本机，不上传任何第三方录音云。
+| Live Recorder & Device Monitor | Structured Notes, Participants & Editor |
+| :---: | :---: |
+| <img src="docs/preview-live.png" alt="Meeting Notes Live Recorder UI" width="380" /> | <img src="docs/preview-notes.png" alt="Meeting Notes Detail & Notes UI" width="380" /> |
 
 ---
 
-## 快速安装（Quick Start）
+## Requirements
 
-> 在 **macOS 14.2+** 终端中执行以下命令安装插件（插件目录默认为 `~/.gemini/config/plugins/meeting-notes`，Manifest `name` 为 `meeting-notes`，显示名 `Meeting Notes`）：
+- **Operating System (Recording)**: macOS 14.2 (Sonoma) or later
+- **Build Toolchain**: Xcode Command Line Tools (`xcode-select --install`, including Swift, `cc`, and `codesign`)
+- **Runtime**: Node.js 22+
+- **Host Client**: Google Antigravity (supporting plugins, MCP Apps side pane / global view, and Skills)
+
+---
+
+## Key Features
+
+- **Zero Unsigned Binaries in Plugin Bundles (Marketplace-Ready / Option B)**:
+  - `npm run build:plugin` packages only the single-file UI (`plugin/ui/app.html`), executable MCP server (`plugin/scripts/meeting-mcp-server.mjs`), `meeting-notes` skill, and inspectable Swift/C sources (`plugin/sources/`). **No unsigned `.app` or `.node` binaries are distributed inside the plugin bundle.**
+  - On first launch on macOS, clicking **Initialize Local Recorder** in the side pane compiles and locally signs `MeetingRecorder.app` (plus optional native helper `safe_openat.node`) directly into `${PLUGIN_DATA}/bin/`, keeping `${PLUGIN_ROOT}` read-only and avoiding cross-machine Gatekeeper quarantine issues.
+  - Built-in pure-Node.js fallback keeps symlink-safe file operations working even without compiled native addons or on non-macOS hosts.
+- **Dual-Track & Mic-Only Capture with Soft Mic Mute & Device-Switch Recovery**:
+  - **Dual-track (`dual`)**: Captures global macOS system audio (remote participants) plus your microphone (local speaker) for Zoom, Google Meet, Microsoft Teams, Feishu/Lark, Tencent Meeting, and browser calls, producing mixed (`mix_*.m4a`), mic (`mic_*.m4a`), remote (`remote_*.m4a`) audio and speaker timelines (`timelines/chunk_*.json`).
+  - **Pre-start & live Mic Mute**: Smooth ~10 ms click-free microphone mute toggle in Dual-Track mode while keeping system audio recording uninterrupted and speaker timelines intact.
+  - **Headphone & Bluetooth Switch Hardening**: Monitors default input/output devices, `kAudioTapPropertyFormat`, and sample-rate transitions with coalesced ~4.5–4.8 s progressive retry backoff across wired headphones and Bluetooth A2DP/HFP switches.
+  - **Mic-only (`mic`)**: Lightweight capture for in-person discussions or voice memos.
+- **Participant Roster, Auto-Memory & Fast Text-Only Refinement**:
+  - Add participant names before starting a recording or edit them anytime afterward (stored per meeting in `participants.json`, with local input autocomplete memory in `settings.json`).
+  - Newly added/updated participants act as an authoritative name-correction lexicon during initial generation, or trigger **Refine by Participants** for rapid text-only transcript & notes alignment without re-reading `.m4a` audio (even after raw audio cleanup).
+- **Inline Notes & Transcript Editor with Find & Replace**:
+  - Edit saved Markdown notes or transcripts directly inside the History detail view with Write/Preview tabs and built-in **Find & Replace All**, including optional sync replacement into `transcript.md` when fixing names or terminology in notes.
+- **Bilingual UI (EN / 中文) & Honest Global-View Fallback**:
+  - Top-bar **EN / 中** toggle (defaults to **English**), **Recent Recordings** quick actions (**View Details**, **Delete** with inline confirmation), and automatic **Copy Prompt** guidance when opened from Antigravity's left-sidebar global view without direct session messaging.
+- **XSS-Safe GFM Markdown Viewer & Local Retention Policies**:
+  - Renders alerts/callouts, Action Items tables, fenced code blocks, nested/task lists, and adapts automatically to light/dark themes.
+  - Raw audio retention modes (`manual`, `after_notes`, `days_7`) never delete untranscribed audio automatically.
+
+---
+
+## Quick Start
+
+> Run in a **macOS 14.2+** terminal to install locally (default plugin dir `~/.gemini/config/plugins/meeting-notes`, manifest `name: "meeting-notes"`, `displayName: "Meeting Notes"`):
 
 ```bash
 git clone https://github.com/nolinsun/meeting-notes.git
 cd meeting-notes
 npm install
 
-# 可选（推荐）：创建本机代码签名证书 "Local Meeting Recorder"
-# 可帮助 macOS TCC 在重建或升级后尽量保留麦克风/系统录音权限
+# Optional (recommended): create local codesign cert "Local Meeting Recorder"
+# to help macOS TCC retain Microphone / System Audio permissions across rebuilds
 bash recorder-macos/scripts/setup-local-cert.sh
 
-# 方式 A：标准开发安装（本机全量编译 UI、MCP Server、原生扩展与 MeetingRecorder.app，并原子安装）
+# Option A (Dev full build): compile UI, MCP server, native addon, and MeetingRecorder.app,
+# then install atomically to ~/.gemini/config/plugins/meeting-notes
 npm run install:plugin
 
-# 方式 B：纯粹按 Marketplace / 方案 B 打包安装（不预置 plugin/bin 二进制，由侧边栏首次点击本机编译）
+# Option B (Marketplace-style local setup): install without prebuilt binaries under plugin/bin/;
+# compile MeetingRecorder.app on demand via "Initialize Local Recorder" in the side pane
 bash scripts/install-plugin.sh --option-b
 ```
 
-安装完成后，在 Google Antigravity 右侧边栏 **「+」菜单** 或全局面板打开 **Meeting Notes**，或直接对 Agent 说：
+Open **Meeting Notes** from Google Antigravity's conversation side pane **"+"** menu (or left-sidebar global view), or prompt the agent directly:
 
 - `Open the Meeting Notes side pane and start recording a meeting`
-- `整理最近一场会议并生成结构化纪要和待办事项`
+- `Transcribe my most recent meeting and generate structured notes with action items`
+- `Search past meeting notes and transcripts for budget or architecture decisions`
 
 ---
 
-## macOS 权限配置
+## macOS Permissions
 
-首次录制前，请在 macOS **系统设置 → 隐私与安全性** 中为 `MeetingRecorder` 开启：
+Before recording for the first time, grant access to `MeetingRecorder` in **System Settings → Privacy & Security**:
 
-1. **麦克风**（双轨与仅麦克风模式均必需）。
-2. **录屏与系统录音 → 仅系统音频录制（System Audio Recording Only）**（双轨模式必需）。
+1. **Microphone** (required for both Dual-Track and Mic-Only modes).
+2. **Screen & System Audio Recording → System Audio Recording Only** (required for Dual-Track mode).
 
 > [!TIP]
-> 侧边栏「Audio Permissions & Devices / 音频权限与设备」面板提供权限检测、隐私设置直达与「重启并重检」按钮。由于无开发者签名切换为 `io.github.nolinsun.meeting-recorder` 或首次本机编译时，如之前曾为旧包授权过，建议按提示重新开启开关并点击「Restart & Recheck」。
+> Use the **Audio Permissions & Devices** strip in the side pane (**Check Permissions**, **Privacy Settings**, **Restart & Recheck**) to diagnose audio permissions at any time.
 
 ---
 
-## 项目结构
+## Project Structure
 
 ```text
 meeting-notes/
-├── recorder-macos/            # macOS Swift 音频采集守护进程源码 (macOS 14.2+)
-│   ├── Package.swift          # Swift Package 清单 (.macOS("14.2"))
+├── docs/                      # Synthetic English UI preview screenshots for README
+│   ├── preview-live.png
+│   └── preview-notes.png
+├── recorder-macos/            # macOS Swift audio capture daemon sources (macOS 14.2+)
+│   ├── Package.swift          # Swift Package manifest (.macOS("14.2"))
 │   ├── Sources/MeetingRecorder/
-│   └── scripts/               # "Local Meeting Recorder" 本地签名证书与 .app 打包脚本
-├── mcp-server/                # MCP Server 与原生安全文件 I/O 模块（含纯 Node 降级）
+│   └── scripts/               # "Local Meeting Recorder" cert setup & .app bundler scripts
+├── mcp-server/                # MCP Server & macOS safe file I/O (with pure-Node fallback)
 │   ├── native/                # safe_openat.c + swift_u64.swift
-│   ├── scripts/               # test-native-fallback.mjs 单元测试
+│   ├── scripts/               # test-native-fallback.mjs tests
 │   └── src/                   # config / native / runtimeSetup / daemon / store / index
-├── ui/                        # MCP App 前端（单文件打包至 plugin/ui/app.html）
-│   ├── src/                   # app.ts、i18n.ts (EN/中)、markdown.ts、styles.css
-│   └── scripts/               # build-ui.mjs 与 test-markdown.mjs
-├── plugin/                    # Antigravity 插件 Manifest、Skill、可执行脚本与随附源码
+├── ui/                        # MCP App frontend (bundled to plugin/ui/app.html)
+│   ├── src/                   # app.ts, i18n.ts (EN/中), markdown.ts, styles.css
+│   └── scripts/               # build-ui.mjs & test-markdown.mjs
+├── plugin/                    # Antigravity plugin manifest, skill, executable server & bundled sources
 │   ├── plugin.json            # name: "meeting-notes", displayName: "Meeting Notes", v0.4.0
-│   ├── mcp_config.json        # 启动 ${PLUGIN_ROOT}/scripts/meeting-mcp-server.mjs
-│   ├── README.md              # Marketplace 英文说明文档
-│   ├── assets/logo.svg        # 插件图标
-│   ├── skills/meeting-notes/  # 会议转写与结构化纪要生成 Skill
-│   ├── scripts/               # (构建产物) meeting-mcp-server.mjs
-│   ├── sources/               # (构建产物) 随包同步的 recorder-macos/ 与 native/ 源码
-│   └── ui/app.html            # (构建产物) 单文件 UI HTML
+│   ├── mcp_config.json        # Launches ${PLUGIN_ROOT}/scripts/meeting-mcp-server.mjs
+│   ├── README.md              # Marketplace documentation
+│   ├── assets/logo.svg        # Plugin icon
+│   ├── skills/meeting-notes/  # Transcription, participant refinement & structured notes workflow skill
+│   ├── scripts/               # (build output) meeting-mcp-server.mjs
+│   ├── sources/               # (build output) synced recorder-macos/ & native/ sources
+│   └── ui/app.html            # (build output) single-file UI bundle
 ├── scripts/
-│   ├── sync-plugin-sources.mjs# 同步可编译源码至 plugin/sources/
-│   └── install-plugin.sh      # 原子安装至 ~/.gemini/config/plugins/meeting-notes（支持 --dest / --option-b）
+│   ├── sync-plugin-sources.mjs# Sync buildable Swift/C sources into plugin/sources/
+│   └── install-plugin.sh      # Atomic install to ~/.gemini/config/plugins/meeting-notes (--dest / --option-b)
 └── package.json
 ```
 
 ---
 
-## 开发与校验命令
+## Development & Verification
 
 ```bash
-# TypeScript 类型检查
+# TypeScript typecheck
 npm run typecheck
 
-# 运行 Markdown 渲染器与纯 Node 安全降级测试
+# Run Markdown renderer & pure-Node safe file I/O / store tests
 npm test
 
-# 仅生成无二进制的 Marketplace/方案 B 插件包 (UI + scripts/ + sources/)
+# Build binary-free Marketplace/Option-B plugin bundle (UI + scripts/ + sources/)
 npm run build:plugin
 
-# 全量构建（包含本机 safe_openat.node 与 MeetingRecorder.app）
+# Full local build (including native safe_openat.node + MeetingRecorder.app)
 npm run build
 
-# 使用 Antigravity CLI 严格校验插件结构
+# Validate plugin structure with the Antigravity CLI
 agy plugin validate ./plugin --strict
 ```
 
 ---
 
-## 隐私与许可（Privacy & License）
+## Privacy & License
 
-- **本地数据目录**：在 Antigravity 插件环境下，所有录音、时间线、逐字稿与会议纪要保存在 `${PLUGIN_DATA}`（默认 `~/.gemini/antigravity/plugin_data/meeting-notes/`；独立启动时默认 `~/Library/Application Support/MeetingNotes/`）。
-- **开源协议**：本项目基于 [MIT License](LICENSE) 开源。
+- **Local Data Directory**: Inside Antigravity, recordings, timelines, participants, transcripts, and notes are stored strictly locally under `${PLUGIN_DATA}` (default `~/.gemini/antigravity/plugin_data/meeting-notes/`, or `~/Library/Application Support/MeetingNotes/` when running standalone without `--data-dir`). No recording data is uploaded to any third-party cloud.
+- **License**: Released under the [MIT License](LICENSE).

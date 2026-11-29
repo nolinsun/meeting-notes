@@ -275,6 +275,13 @@ func runSelfTest(outputDir: URL, chunkSec: Double) -> Int32 {
             return 14
         }
 
+        do {
+            try RecorderCoordinator.runMicMuteSelfTest()
+        } catch {
+            fputs("Self-test failed at RecorderCoordinator.runMicMuteSelfTest: \(error.localizedDescription)\n", stderr)
+            return 15
+        }
+
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let outData = try encoder.encode(manifest)

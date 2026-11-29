@@ -34,6 +34,7 @@ interface RecorderSnapshot {
   inputDeviceName?: string;
   outputDeviceName?: string;
   systemAudioStatus?: string;
+  micMuted?: boolean;
   lastError?: string;
 }
 
@@ -96,6 +97,7 @@ interface MeetingDetail {
     lastError?: string;
   };
   speakerStats?: SpeakerStats;
+  participants?: string[];
   transcribedChunkIds: string[];
   missingChunkIds: string[];
   transcript: string;
@@ -132,6 +134,19 @@ interface CopiedPromptFallback {
   reason?: string;
 }
 
+interface EditingDocState {
+  meetingId: string;
+  kind: "notes" | "transcript";
+  draft: string;
+  original: string;
+  preview: boolean;
+  findText: string;
+  replaceText: string;
+  alsoReplaceTranscript: boolean;
+  pendingSiblingReplacements: Array<{ find: string; replace: string }>;
+  confirmDiscard: boolean;
+}
+
 interface AppState {
   tab: "live" | "history";
   historyDetailOpen: boolean;
@@ -139,7 +154,9 @@ interface AppState {
   langInitializedFromServer: boolean;
   runtimeStatus: RuntimeStatus | null;
   selectedMode: "dual" | "mic";
+  dualMicMuted: boolean;
   audioRetentionPolicy: "manual" | "after_notes" | "days_7";
+  rememberedParticipants: string[];
   hasMessageCap: boolean;
   hasOpenLinksCap: boolean;
   hostConnected: boolean;
@@ -151,6 +168,12 @@ interface AppState {
   lastAudioProbeMessage: string | null;
   recentMeetings: MeetingSummary[];
   draftTitle: string;
+  draftParticipants: string[];
+  draftParticipantInput: string;
+  editingParticipantsId: string | null;
+  detailParticipantsDraft: string[];
+  detailParticipantInput: string;
+  editingDoc: EditingDocState | null;
   actionBusy: boolean;
   bannerError: string | null;
   justStoppedMeetingId: string | null;
@@ -178,7 +201,9 @@ const state: AppState = {
   langInitializedFromServer: false,
   runtimeStatus: null,
   selectedMode: "dual",
+  dualMicMuted: false,
   audioRetentionPolicy: "manual",
+  rememberedParticipants: [],
   hasMessageCap: false,
   hasOpenLinksCap: false,
   hostConnected: false,
@@ -190,6 +215,12 @@ const state: AppState = {
   lastAudioProbeMessage: null,
   recentMeetings: [],
   draftTitle: "",
+  draftParticipants: [],
+  draftParticipantInput: "",
+  editingParticipantsId: null,
+  detailParticipantsDraft: [],
+  detailParticipantInput: "",
+  editingDoc: null,
   actionBusy: false,
   bannerError: null,
   justStoppedMeetingId: null,
@@ -220,6 +251,7 @@ let selectedDetailRevision: string | null = null;
 function svgIcon(
   kind:
     | "mic"
+    | "micOff"
     | "dual"
     | "stop"
     | "notes"
@@ -237,6 +269,10 @@ function svgIcon(
     case "mic":
       return wrap(
         `<rect x="5.5" y="2" width="5" height="7" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0"/><path d="M8 12v2.2"/><path d="M5.5 14.2h5"/>`,
+      );
+    case "micOff":
+      return wrap(
+        `<rect x="5.5" y="2" width="5" height="7" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0"/><path d="M8 12v2.2"/><path d="M5.5 14.2h5"/><path d="M2.5 2.5 13.5 13.5"/>`,
       );
     case "dual":
       return wrap(
@@ -314,8 +350,45 @@ function extractToolTextError(res: { isError?: boolean; content?: Array<{ type: 
 }
 
 function isEditingProtectedInput(): boolean {
+  if (state.editingDoc !== null || state.editingParticipantsId !== null) {
+    return true;
+  }
   const activeId = document.activeElement?.id;
-  return activeId === "rename-input" || activeId === "retention-policy-select";
+  return (
+    activeId === "rename-input" ||
+    activeId === "retention-policy-select" ||
+    activeId === "draft-participants-input" ||
+    activeId === "detail-participants-input" ||
+    activeId === "editor-textarea" ||
+    activeId === "editor-find-input" ||
+    activeId === "editor-replace-input"
+  );
+}
+
+function parseParticipantTokens(raw: string): string[] {
+  const parts = raw.split(/[,，、;\n；]+/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const cleaned = part.replace(/[\r\n\t]+/g, " ").trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function appendParticipantList(existing: string[], additions: string[]): string[] {
+  const out = [...existing];
+  const seen = new Set(existing);
+  for (const name of additions) {
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+    if (out.length >= 100) break;
+  }
+  return out;
 }
 
 function isMeetingGenerating(meetingId: string): boolean {
@@ -354,6 +427,7 @@ async function pollLiveOnce(options?: { autoLaunch?: boolean; forceRender?: bool
       settings?: {
         audioRetentionPolicy?: "manual" | "after_notes" | "days_7";
         uiLanguage?: UiLang;
+        rememberedParticipants?: string[];
       };
       recentMeetings?: MeetingSummary[];
       selectedMeeting?: { summary: MeetingSummary; revision: string } | null;
@@ -383,6 +457,11 @@ async function pollLiveOnce(options?: { autoLaunch?: boolean; forceRender?: bool
         data.settings?.audioRetentionPolicy === "days_7")
     ) {
       state.audioRetentionPolicy = data.settings.audioRetentionPolicy;
+    }
+    if (!state.actionBusy && Array.isArray(data.settings?.rememberedParticipants)) {
+      state.rememberedParticipants = data.settings.rememberedParticipants.filter(
+        (x): x is string => typeof x === "string",
+      );
     }
     if (Array.isArray(data.recentMeetings)) {
       state.recentMeetings = data.recentMeetings;
@@ -420,7 +499,13 @@ async function pollLiveOnce(options?: { autoLaunch?: boolean; forceRender?: bool
       }, 2800);
     }
 
-    if (state.tab === "history" && state.historyDetailOpen && state.selectedMeetingId) {
+    if (
+      state.tab === "history" &&
+      state.historyDetailOpen &&
+      state.selectedMeetingId &&
+      state.editingDoc === null &&
+      state.editingParticipantsId === null
+    ) {
       if (data.selectedMeeting && data.selectedMeeting.summary?.id === state.selectedMeetingId) {
         const cur = state.selectedDetail?.summary;
         if (
@@ -464,6 +549,7 @@ async function pollLiveOnce(options?: { autoLaunch?: boolean; forceRender?: bool
       daemonRunning: state.daemonRunning,
       daemonError: state.daemonError,
       snapshot: state.snapshot,
+      dualMicMuted: state.dualMicMuted,
       permissions: state.permissions,
       audioRetentionPolicy: state.audioRetentionPolicy,
       recentMeetings: state.recentMeetings,
@@ -502,6 +588,10 @@ async function pollLiveOnce(options?: { autoLaunch?: boolean; forceRender?: bool
 function openMeetingDetail(meetingId: string) {
   state.tab = "history";
   state.historyDetailOpen = true;
+  state.editingDoc = null;
+  state.editingParticipantsId = null;
+  state.detailParticipantsDraft = [];
+  state.detailParticipantInput = "";
   if (typeof window.scrollTo === "function") {
     window.scrollTo({ top: 0 });
   }
@@ -509,10 +599,19 @@ function openMeetingDetail(meetingId: string) {
 }
 
 function closeMeetingDetail() {
+  if (state.editingDoc && state.editingDoc.draft !== state.editingDoc.original) {
+    state.editingDoc = { ...state.editingDoc, confirmDiscard: true };
+    render();
+    return;
+  }
   state.historyDetailOpen = false;
   state.confirmDeleteId = null;
   state.confirmCleanupId = null;
   state.renamingId = null;
+  state.editingDoc = null;
+  state.editingParticipantsId = null;
+  state.detailParticipantsDraft = [];
+  state.detailParticipantInput = "";
   render();
   if (typeof window.scrollTo === "function") {
     window.scrollTo({ top: 0 });
@@ -759,21 +858,76 @@ async function handleStartRecording() {
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `start-${Date.now()}`;
+    const pendingTokens = parseParticipantTokens(state.draftParticipantInput);
+    const mergedParticipants = appendParticipantList(state.draftParticipants, pendingTokens);
     const args: Record<string, unknown> = {
       mode: state.selectedMode,
       idempotencyKey,
     };
+    if (state.selectedMode === "dual" && state.dualMicMuted) {
+      args.micMuted = true;
+    }
     if (state.draftTitle.trim()) {
       args.title = state.draftTitle.trim();
+    }
+    if (mergedParticipants.length > 0) {
+      args.participants = mergedParticipants;
     }
     const res = await app.callServerTool({ name: "meeting_start", arguments: args });
     const err = extractToolTextError(res as never);
     if (err) {
       state.bannerError = err;
     } else {
+      const data = (res.structuredContent ?? {}) as {
+        snapshot?: RecorderSnapshot;
+        rememberedParticipants?: string[];
+      };
+      if (data.snapshot) state.snapshot = data.snapshot;
+      if (Array.isArray(data.rememberedParticipants)) {
+        state.rememberedParticipants = data.rememberedParticipants;
+      }
+      state.draftTitle = "";
+      state.draftParticipants = [];
+      state.draftParticipantInput = "";
+    }
+  } catch (err) {
+    state.bannerError = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.actionBusy = false;
+    render();
+    await pollLiveOnce({ forceRender: true });
+  }
+}
+
+async function handleToggleDualMicMute() {
+  const recState = state.snapshot?.state ?? "idle";
+  if (recState === "starting" || recState === "finalizing") return;
+  if (recState !== "recording") {
+    state.dualMicMuted = !state.dualMicMuted;
+    render();
+    return;
+  }
+  if (state.snapshot?.mode !== "dual" || state.actionBusy) return;
+  const nextMuted = !Boolean(state.snapshot?.micMuted);
+  state.actionBusy = true;
+  state.bannerError = null;
+  render();
+  const t = getStrings(state.lang);
+  try {
+    const res = await app.callServerTool({
+      name: "app_set_mic_mute",
+      arguments: {
+        muted: nextMuted,
+        ...(state.snapshot?.meetingId ? { meetingId: state.snapshot.meetingId } : {}),
+      },
+    });
+    const err = extractToolTextError(res as never);
+    if (err) {
+      state.bannerError = err;
+    } else {
       const data = (res.structuredContent ?? {}) as { snapshot?: RecorderSnapshot };
       if (data.snapshot) state.snapshot = data.snapshot;
-      state.draftTitle = "";
+      showToast(nextMuted ? t.micMutedToast : t.micUnmutedToast);
     }
   } catch (err) {
     state.bannerError = err instanceof Error ? err.message : String(err);
@@ -890,6 +1044,21 @@ function buildTranscribePrompt(meeting: MeetingSummary): string {
     .join(" ");
 }
 
+function buildRefineParticipantsPrompt(meeting: MeetingSummary): string {
+  if (state.lang === "en") {
+    return [
+      `Use Section 6 (Fast Participant-Based Refinement) of the meeting-notes skill for meeting \`${meeting.id}\`.`,
+      `Call \`meeting_get({ meetingId: "${meeting.id}" })\` to read the latest \`participants\` roster, \`transcriptPath\`, and \`notesPath\`.`,
+      `Do NOT re-read .m4a audio chunks; read the existing transcript/notes Markdown via \`read_file\`, correct misheard participant names, speaker labels, and Action Item owners against \`participants\`, and save both using one batched \`meeting_save_result({ meetingId: "${meeting.id}", kind: "bundle", ... })\` call.`,
+    ].join(" ");
+  }
+  return [
+    `请使用 meeting-notes 技能第 6 节（基于参会人员的纯文本快速校对）修正会议 \`${meeting.id}\` 的逐字稿与纪要。`,
+    `请先调用 \`meeting_get({ meetingId: "${meeting.id}" })\` 读取最新 \`participants\` 参会人名单以及 \`transcriptPath\`、\`notesPath\`。`,
+    `不要重听 .m4a 音频，直接用 \`read_file\` 读取现有逐字稿与纪要文本，对照 \`participants\` 修正误听姓名、说话人称呼和行动项负责人，然后通过一次 \`meeting_save_result({ meetingId: "${meeting.id}", kind: "bundle", ... })\` 保存。`,
+  ].join(" ");
+}
+
 const MISSING_TOOL_RE =
   /(?:tool\s+['"`]?app_notes_job['"`]?\s+not\s+found|unknown\s+tool(?:\s*[:(]?\s*['"`]?app_notes_job['"`]?)?|method\s+not\s+found|(?<![0-9])-32601(?![0-9]))/i;
 
@@ -904,12 +1073,16 @@ function isMissingNotesJobToolError(errOrText: unknown): boolean {
 
 async function handleSendToAgent(
   meeting: MeetingSummary,
-  options?: { target?: "new" | "current" },
+  options?: { target?: "new" | "current"; mode?: "transcribe" | "refine_participants" },
 ) {
   if (state.actionBusy || isMeetingGenerating(meeting.id)) return;
   const target = options?.target ?? "new";
+  const promptMode = options?.mode ?? "transcribe";
   const t = getStrings(state.lang);
-  const prompt = buildTranscribePrompt(meeting);
+  const prompt =
+    promptMode === "refine_participants"
+      ? buildRefineParticipantsPrompt(meeting)
+      : buildTranscribePrompt(meeting);
   if (state.hostConnected && !state.hasMessageCap) {
     await copyMarkdownText(prompt, true);
     state.copiedPromptBox = {
@@ -1231,6 +1404,123 @@ async function handleSaveRename(meetingId: string) {
   }
 }
 
+async function handleSaveParticipants(meetingId: string) {
+  if (state.actionBusy) return;
+  const pending = parseParticipantTokens(state.detailParticipantInput);
+  const merged = appendParticipantList(state.detailParticipantsDraft, pending);
+  state.actionBusy = true;
+  state.bannerError = null;
+  render();
+  const t = getStrings(state.lang);
+  try {
+    const res = await app.callServerTool({
+      name: "app_set_participants",
+      arguments: { meetingId, participants: merged },
+    });
+    const err = extractToolTextError(res as never);
+    if (err) {
+      state.bannerError = err;
+    } else {
+      const data = (res.structuredContent ?? {}) as {
+        participants?: string[];
+        rememberedParticipants?: string[];
+      };
+      if (Array.isArray(data.rememberedParticipants)) {
+        state.rememberedParticipants = data.rememberedParticipants;
+      }
+      state.editingParticipantsId = null;
+      state.detailParticipantsDraft = [];
+      state.detailParticipantInput = "";
+      const detail = state.selectedDetail;
+      const hasDoc = Boolean(detail?.summary.hasNotes || detail?.summary.hasTranscript);
+      showToast(
+        (data.participants?.length ?? merged.length) > 0 && hasDoc
+          ? t.participantsSavedRefineHint
+          : t.participantsSavedToast,
+      );
+      await loadMeetingDetail(meetingId);
+    }
+  } catch (err) {
+    state.bannerError = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.actionBusy = false;
+    render();
+  }
+}
+
+async function handleSaveEditDoc() {
+  const ed = state.editingDoc;
+  if (!ed || state.actionBusy) return;
+  state.actionBusy = true;
+  state.bannerError = null;
+  render();
+  const t = getStrings(state.lang);
+  try {
+    const syncReplacements =
+      ed.kind === "notes" && ed.alsoReplaceTranscript && ed.pendingSiblingReplacements.length > 0
+        ? ed.pendingSiblingReplacements
+        : undefined;
+    const res = await app.callServerTool({
+      name: "app_save_meeting_text",
+      arguments: {
+        meetingId: ed.meetingId,
+        kind: ed.kind,
+        content: ed.draft,
+        ...(syncReplacements ? { syncReplacements } : {}),
+      },
+    });
+    const err = extractToolTextError(res as never);
+    if (err) {
+      state.bannerError = err;
+    } else {
+      const data = (res.structuredContent ?? {}) as { siblingReplacementsCount?: number };
+      const siblingCount = data.siblingReplacementsCount ?? 0;
+      const savedMeetingId = ed.meetingId;
+      state.editingDoc = null;
+      showToast(siblingCount > 0 ? t.docSavedSyncedToast(siblingCount) : t.docSavedToast);
+      await pollLiveOnce({ forceRender: true });
+      if (state.selectedMeetingId === savedMeetingId) {
+        await loadMeetingDetail(savedMeetingId);
+      }
+    }
+  } catch (err) {
+    state.bannerError = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.actionBusy = false;
+    render();
+  }
+}
+
+function handleEditorReplaceAll() {
+  const ed = state.editingDoc;
+  if (!ed) return;
+  const t = getStrings(state.lang);
+  const find = ed.findText;
+  if (!find || find === ed.replaceText) {
+    showToast(t.noMatchesToast);
+    return;
+  }
+  const parts = ed.draft.split(find);
+  const count = parts.length - 1;
+  if (count <= 0) {
+    showToast(t.noMatchesToast);
+    return;
+  }
+  const nextDraft = parts.join(ed.replaceText);
+  const nextPending =
+    ed.kind === "notes"
+      ? [...ed.pendingSiblingReplacements, { find, replace: ed.replaceText }]
+      : ed.pendingSiblingReplacements;
+  state.editingDoc = {
+    ...ed,
+    draft: nextDraft,
+    pendingSiblingReplacements: nextPending,
+    confirmDiscard: false,
+  };
+  showToast(t.replacedCountToast(count));
+  render();
+}
+
 async function handleSearch(query: string) {
   state.searchQuery = query;
   const seq = ++searchSeq;
@@ -1532,6 +1822,7 @@ function renderLiveTab(): string {
 
   const mePct = Math.round(Math.min(1, Math.max(0, snap?.meLevel ?? 0)) * 100);
   const remotePct = Math.round(Math.min(1, Math.max(0, snap?.remoteLevel ?? 0)) * 100);
+  const isMicMuted = isRecording || isFinalizing ? Boolean(snap?.micMuted) : state.dualMicMuted;
 
   const justStoppedMeeting = state.justStoppedMeetingId
     ? state.recentMeetings.find(
@@ -1713,9 +2004,46 @@ function renderLiveTab(): string {
       </div>
       ${permStripHtml}
       ${
+        !isRecording && !isFinalizing && effectiveMode === "dual"
+          ? `
+            <div class="mic-mute-row" data-mic-mute-prestart="true">
+              <div class="mic-mute-info">
+                <span class="mic-mute-title">${svgIcon(isMicMuted ? "micOff" : "mic")}${escapeHtml(t.dualMicToggleLabel)}</span>
+                <span class="mic-mute-sub">${escapeHtml(isMicMuted ? t.dualMicMutedHint : t.dualMicActiveHint)}</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm ${isMicMuted ? "btn-muted-active" : ""}"
+                data-action="toggle-mic-mute"
+                aria-pressed="${isMicMuted ? "true" : "false"}"
+                ${state.actionBusy ? "disabled" : ""}
+              >
+                ${svgIcon(isMicMuted ? "micOff" : "mic")}${escapeHtml(isMicMuted ? t.unmuteMicBtn : t.muteMicBtn)}
+              </button>
+            </div>
+          `
+          : ""
+      }
+      ${
         !isRecording && !isFinalizing
           ? `<div class="input-row">
                <input id="draft-title-input" class="text-input" type="text" maxlength="500" placeholder="${escapeHtml(t.draftTitlePlaceholder)}" value="${escapeHtml(state.draftTitle)}" />
+             </div>
+             <div class="participants-draft-box">
+               ${
+                 state.draftParticipants.length > 0
+                   ? `<div class="participant-tags">${state.draftParticipants
+                       .map(
+                         (name, idx) =>
+                           `<span class="participant-tag">${escapeHtml(name)}<button type="button" class="participant-tag-remove" data-action="remove-draft-participant" data-idx="${idx}" aria-label="${escapeHtml(t.removeParticipantAria(name))}">×</button></span>`,
+                       )
+                       .join("")}</div>`
+                   : ""
+               }
+               <div class="participant-input-row">
+                 <input id="draft-participants-input" class="text-input" type="text" list="remembered-participants-list" maxlength="200" placeholder="${escapeHtml(t.participantsPlaceholder)}" value="${escapeHtml(state.draftParticipantInput)}" />
+                 <button type="button" class="btn btn-sm" data-action="add-draft-participant" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.addParticipantBtn)}</button>
+               </div>
              </div>`
           : ""
       }
@@ -1748,10 +2076,27 @@ function renderLiveTab(): string {
               <div class="meter-group">
                 <div class="meter-row">
                   <div class="meter-label-row">
-                    <span>${escapeHtml(t.speakerMeMic)}</span>
-                    <span>${mePct}%</span>
+                    <span>${escapeHtml(t.speakerMeMic)}${
+                      effectiveMode === "dual" && isMicMuted
+                        ? ` <span class="sys-pill muted">${escapeHtml(t.micMutedPill)}</span>`
+                        : ""
+                    }</span>
+                    ${
+                      effectiveMode === "dual"
+                        ? `<span class="item-actions">
+                             <button
+                               type="button"
+                               class="btn btn-sm ${isMicMuted ? "btn-muted-active" : "btn-ghost"}"
+                               data-action="toggle-mic-mute"
+                               aria-pressed="${isMicMuted ? "true" : "false"}"
+                               ${!isRecording || state.actionBusy ? "disabled" : ""}
+                             >${svgIcon(isMicMuted ? "micOff" : "mic")}${escapeHtml(isMicMuted ? t.unmuteMicBtn : t.muteMicBtn)}</button>
+                             <span>${isMicMuted ? 0 : mePct}%</span>
+                           </span>`
+                        : `<span>${mePct}%</span>`
+                    }
                   </div>
-                  <div class="meter-track"><div class="meter-fill" style="width:${mePct}%"></div></div>
+                  <div class="meter-track ${effectiveMode === "dual" && isMicMuted ? "muted" : ""}"><div class="meter-fill" style="width:${effectiveMode === "dual" && isMicMuted ? 0 : mePct}%"></div></div>
                 </div>
                 ${
                   effectiveMode === "dual"
@@ -1807,6 +2152,17 @@ function renderHistoryTab(): string {
       const gaps = detail.manifest?.gaps ?? [];
       const failedCount = detail.manifest?.failedChunkCount ?? s.failedChunkCount;
       const stats = detail.speakerStats;
+      const participants = detail.participants ?? [];
+      const isEditingParticipants = state.editingParticipantsId === s.id;
+      const isEditingActiveDoc = Boolean(
+        state.editingDoc &&
+          state.editingDoc.meetingId === s.id &&
+          state.editingDoc.kind === state.detailTab,
+      );
+      const canEditActiveDoc =
+        !isRecordingThis &&
+        s.status !== "empty" &&
+        (activeText.trim().length > 0 || (state.detailTab === "notes" ? s.hasNotes : s.hasTranscript));
       const actionLabel = transcribeButtonLabel(s);
 
       detailHtml = `
@@ -1852,12 +2208,59 @@ function renderHistoryTab(): string {
             ? `<div class="banner"><div><strong>${escapeHtml(t.partialDetailTitle)}</strong><div class="muted-note">${gaps.length > 0 ? escapeHtml(t.partialDetailGaps(gaps.length)) : ""}${gaps.length > 0 && failedCount > 0 ? " · " : ""}${failedCount > 0 ? escapeHtml(t.partialDetailFailed(failedCount)) : ""}${detail.manifest?.lastError ? ` · ${escapeHtml(detail.manifest.lastError)}` : ""}</div></div></div>`
             : ""
         }
+        <div class="participants-bar" data-participants-bar="true">
+          <div class="participants-bar-head">
+            <span class="participants-title">${escapeHtml(t.participantsLabel)}</span>
+            <div class="item-actions">
+              ${
+                isEditingParticipants
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-action="save-participants" data-id="${escapeHtml(s.id)}" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.save)}</button>
+                     <button type="button" class="btn btn-sm" data-action="cancel-edit-participants" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.cancel)}</button>`
+                  : `<button type="button" class="btn btn-sm" data-action="start-edit-participants" data-id="${escapeHtml(s.id)}" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.editParticipantsBtn)}</button>
+                     ${
+                       participants.length > 0 && (s.hasNotes || s.hasTranscript) && !isRecordingThis
+                         ? `<button type="button" class="btn btn-primary btn-sm" data-action="refine-participants" data-id="${escapeHtml(s.id)}" ${state.actionBusy || isMeetingGenerating(s.id) ? "disabled" : ""}>${svgIcon("notes")}${escapeHtml(state.hostConnected && !state.hasMessageCap ? t.copyRefinePromptBtn : t.refineByParticipantsBtn)}</button>`
+                         : ""
+                     }`
+              }
+            </div>
+          </div>
+          ${
+            isEditingParticipants
+              ? `
+                ${
+                  state.detailParticipantsDraft.length > 0
+                    ? `<div class="participant-tags">${state.detailParticipantsDraft
+                        .map(
+                          (name, idx) =>
+                            `<span class="participant-tag">${escapeHtml(name)}<button type="button" class="participant-tag-remove" data-action="remove-detail-participant" data-idx="${idx}" aria-label="${escapeHtml(t.removeParticipantAria(name))}">×</button></span>`,
+                        )
+                        .join("")}</div>`
+                    : ""
+                }
+                <div class="participant-input-row">
+                  <input id="detail-participants-input" class="text-input" type="text" list="remembered-participants-list" maxlength="200" placeholder="${escapeHtml(t.participantsPlaceholder)}" value="${escapeHtml(state.detailParticipantInput)}" />
+                  <button type="button" class="btn btn-sm" data-action="add-detail-participant" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.addParticipantBtn)}</button>
+                </div>
+              `
+              : participants.length > 0
+                ? `<div class="participant-tags">${participants
+                    .map((name) => `<span class="participant-tag">${escapeHtml(name)}</span>`)
+                    .join("")}</div>`
+                : `<div class="muted-note">${escapeHtml(t.participantsEmpty)}</div>`
+          }
+        </div>
         <div class="item-actions">
           <div class="tab-group">
             <button type="button" class="tab-btn ${state.detailTab === "notes" ? "active" : ""}" data-action="detail-tab" data-tab="notes">${escapeHtml(t.tabNotes)}</button>
             <button type="button" class="tab-btn ${state.detailTab === "transcript" ? "active" : ""}" data-action="detail-tab" data-tab="transcript">${escapeHtml(t.tabTranscript)}</button>
           </div>
           <button type="button" class="btn btn-sm" data-action="copy-active" ${!activeText ? "disabled" : ""}>${escapeHtml(t.copyMarkdown)}</button>
+          ${
+            canEditActiveDoc && !isEditingActiveDoc
+              ? `<button type="button" class="btn btn-sm" data-action="start-edit-doc" ${state.actionBusy || isMeetingGenerating(s.id) || isActiveTruncated ? "disabled" : ""} ${isActiveTruncated ? `title="${escapeHtml(t.editDocTruncatedTitle)}"` : ""}>${escapeHtml(t.editDocBtn)}</button>`
+              : ""
+          }
           ${
             ((!s.audioCleaned && s.audioBytesTotal > 0) || s.hasCleanableAudio === true) && !isRecordingThis
               ? isConfirmingClean
@@ -1892,19 +2295,74 @@ function renderHistoryTab(): string {
             : ""
         }
       </div>
-      <div class="markdown-body">
-        ${
-          !activeText.trim() && s.chunkCount > 0 && !isRecordingThis && s.status !== "empty"
-            ? `<div class="notes-empty-cta">
-                 <strong>${escapeHtml(state.detailTab === "notes" ? t.emptyNotesTitle : t.emptyTranscriptTitle)}</strong>
-                 <div class="muted-note">${escapeHtml(t.emptyDetailDesc(formatDuration(s.totalDurationSec), s.chunkCount, s.transcribedChunkCount))}</div>
-                 <button type="button" class="btn btn-primary btn-sm" data-action="transcribe" data-id="${escapeHtml(s.id)}" ${state.actionBusy || isMeetingGenerating(s.id) ? "disabled" : ""}>
-                   ${svgIcon("notes")}${escapeHtml(actionLabel)}
-                 </button>
-               </div>`
-            : renderMarkdown(activeText, state.lang)
-        }
-      </div>
+      ${
+        isEditingActiveDoc && state.editingDoc
+          ? `
+            <div class="editor-shell" data-doc-editor="true">
+              <div class="editor-toolbar">
+                <div class="tab-group">
+                  <button type="button" class="tab-btn ${!state.editingDoc.preview ? "active" : ""}" data-action="editor-mode" data-mode="write">${escapeHtml(t.editorWriteTab)}</button>
+                  <button type="button" class="tab-btn ${state.editingDoc.preview ? "active" : ""}" data-action="editor-mode" data-mode="preview">${escapeHtml(t.editorPreviewTab)}</button>
+                </div>
+                <div class="item-actions">
+                  <button type="button" class="btn btn-primary btn-sm" data-action="save-edit-doc" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.save)}</button>
+                  <button type="button" class="btn btn-sm" data-action="cancel-edit-doc" ${state.actionBusy ? "disabled" : ""}>${escapeHtml(t.cancel)}</button>
+                </div>
+              </div>
+              ${
+                state.editingDoc.confirmDiscard
+                  ? `<div class="editor-discard-bar">
+                       <span>${escapeHtml(t.unsavedChangesHint)}</span>
+                       <div class="item-actions">
+                         <button type="button" class="btn btn-danger btn-sm" data-action="confirm-discard-edit">${escapeHtml(t.discardChangesBtn)}</button>
+                         <button type="button" class="btn btn-sm" data-action="keep-editing-doc">${escapeHtml(t.keepEditingBtn)}</button>
+                       </div>
+                     </div>`
+                  : ""
+              }
+              ${
+                !state.editingDoc.preview
+                  ? `
+                    <div class="editor-find-bar">
+                      <div class="editor-find-inputs">
+                        <input id="editor-find-input" class="text-input" type="text" maxlength="500" placeholder="${escapeHtml(t.findPlaceholder)}" value="${escapeHtml(state.editingDoc.findText)}" />
+                        <input id="editor-replace-input" class="text-input" type="text" maxlength="500" placeholder="${escapeHtml(t.replacePlaceholder)}" value="${escapeHtml(state.editingDoc.replaceText)}" />
+                        <button type="button" class="btn btn-sm" data-action="editor-replace-all" ${!state.editingDoc.findText || state.actionBusy ? "disabled" : ""}>${escapeHtml(t.replaceAllBtn)}</button>
+                      </div>
+                      ${
+                        state.editingDoc.kind === "notes" && s.hasTranscript
+                          ? `<label class="editor-sync-label">
+                               <input id="editor-sync-transcript" type="checkbox" ${state.editingDoc.alsoReplaceTranscript ? "checked" : ""} />
+                               <span>${escapeHtml(t.syncTranscriptLabel)}</span>
+                               ${
+                                 state.editingDoc.alsoReplaceTranscript && state.editingDoc.pendingSiblingReplacements.length > 0
+                                   ? `<span class="muted-note">(${escapeHtml(t.pendingTranscriptReplacements(state.editingDoc.pendingSiblingReplacements.length))})</span>`
+                                   : ""
+                               }
+                             </label>`
+                          : ""
+                      }
+                    </div>
+                    <textarea id="editor-textarea" class="editor-textarea" placeholder="${escapeHtml(t.editorPlaceholder)}">${escapeHtml(state.editingDoc.draft)}</textarea>
+                  `
+                  : `<div class="markdown-body">${renderMarkdown(state.editingDoc.draft, state.lang)}</div>`
+              }
+            </div>
+          `
+          : `<div class="markdown-body">
+              ${
+                !activeText.trim() && s.chunkCount > 0 && !isRecordingThis && s.status !== "empty"
+                  ? `<div class="notes-empty-cta">
+                       <strong>${escapeHtml(state.detailTab === "notes" ? t.emptyNotesTitle : t.emptyTranscriptTitle)}</strong>
+                       <div class="muted-note">${escapeHtml(t.emptyDetailDesc(formatDuration(s.totalDurationSec), s.chunkCount, s.transcribedChunkCount))}</div>
+                       <button type="button" class="btn btn-primary btn-sm" data-action="transcribe" data-id="${escapeHtml(s.id)}" ${state.actionBusy || isMeetingGenerating(s.id) ? "disabled" : ""}>
+                         ${svgIcon("notes")}${escapeHtml(actionLabel)}
+                       </button>
+                     </div>`
+                  : renderMarkdown(activeText, state.lang)
+              }
+            </div>`
+      }
     `;
     }
 
@@ -2005,10 +2463,17 @@ function render() {
   if (!root) return;
   const t = getStrings(state.lang);
 
-  const activeEl = document.activeElement as HTMLInputElement | null;
+  const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
   const activeId = activeEl?.id ?? null;
   const selectionStart = activeEl?.selectionStart ?? null;
   const selectionEnd = activeEl?.selectionEnd ?? null;
+  const activeDraftNames = new Set(
+    state.editingParticipantsId !== null ? state.detailParticipantsDraft : state.draftParticipants,
+  );
+  const datalistHtml = `<datalist id="remembered-participants-list">${state.rememberedParticipants
+    .filter((name) => !activeDraftNames.has(name))
+    .map((name) => `<option value="${escapeHtml(name)}"></option>`)
+    .join("")}</datalist>`;
 
   const recState = state.snapshot?.state ?? "idle";
   const pillClass =
@@ -2089,11 +2554,12 @@ function render() {
         ${state.tab === "live" ? renderLiveTab() : renderHistoryTab()}
       </main>
     </div>
+    ${datalistHtml}
     ${state.toastText ? `<div class="toast">${escapeHtml(state.toastText)}</div>` : ""}
   `;
 
   if (activeId) {
-    const restored = document.getElementById(activeId) as HTMLInputElement | null;
+    const restored = document.getElementById(activeId) as HTMLInputElement | HTMLTextAreaElement | null;
     if (restored) {
       restored.focus();
       if (selectionStart !== null && selectionEnd !== null && typeof restored.setSelectionRange === "function") {
@@ -2108,10 +2574,25 @@ function render() {
 }
 
 document.addEventListener("input", (event) => {
-  const target = event.target as HTMLInputElement | null;
+  const target = event.target as HTMLInputElement | HTMLTextAreaElement | null;
   if (!target) return;
   if (target.id === "draft-title-input") {
     state.draftTitle = target.value;
+  } else if (target.id === "draft-participants-input") {
+    state.draftParticipantInput = target.value;
+  } else if (target.id === "detail-participants-input") {
+    state.detailParticipantInput = target.value;
+  } else if (target.id === "editor-textarea" && state.editingDoc) {
+    state.editingDoc = { ...state.editingDoc, draft: target.value, confirmDiscard: false };
+  } else if (target.id === "editor-find-input" && state.editingDoc) {
+    const prevEmpty = state.editingDoc.findText.length === 0;
+    const nextEmpty = target.value.length === 0;
+    state.editingDoc = { ...state.editingDoc, findText: target.value };
+    if (prevEmpty !== nextEmpty) {
+      render();
+    }
+  } else if (target.id === "editor-replace-input" && state.editingDoc) {
+    state.editingDoc = { ...state.editingDoc, replaceText: target.value };
   } else if (target.id === "search-input") {
     void handleSearch(target.value);
   } else if (target.id === "rename-input") {
@@ -2119,9 +2600,41 @@ document.addEventListener("input", (event) => {
   }
 });
 
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  const target = event.target as HTMLInputElement | null;
+  if (!target) return;
+  if (target.id === "draft-participants-input") {
+    event.preventDefault();
+    const tokens = parseParticipantTokens(state.draftParticipantInput);
+    if (tokens.length > 0) {
+      state.draftParticipants = appendParticipantList(state.draftParticipants, tokens);
+      state.draftParticipantInput = "";
+      render();
+    }
+  } else if (target.id === "detail-participants-input") {
+    event.preventDefault();
+    const tokens = parseParticipantTokens(state.detailParticipantInput);
+    if (tokens.length > 0) {
+      state.detailParticipantsDraft = appendParticipantList(state.detailParticipantsDraft, tokens);
+      state.detailParticipantInput = "";
+      render();
+    }
+  }
+});
+
 document.addEventListener("change", (event) => {
-  const target = event.target as HTMLSelectElement | null;
-  if (!target || target.id !== "retention-policy-select") return;
+  const target = event.target as HTMLSelectElement | HTMLInputElement | null;
+  if (!target) return;
+  if (target.id === "editor-sync-transcript" && state.editingDoc) {
+    state.editingDoc = {
+      ...state.editingDoc,
+      alsoReplaceTranscript: Boolean((target as HTMLInputElement).checked),
+    };
+    render();
+    return;
+  }
+  if (target.id !== "retention-policy-select") return;
   const val = target.value;
   if (val === "manual" || val === "after_notes" || val === "days_7") {
     void handleChangeRetentionPolicy(val);
@@ -2168,6 +2681,13 @@ document.addEventListener("click", (event) => {
       void handleSetupRuntime();
       break;
     case "switch-live":
+      if (state.editingDoc && state.editingDoc.draft !== state.editingDoc.original) {
+        state.editingDoc = { ...state.editingDoc, confirmDiscard: true };
+        render();
+        break;
+      }
+      state.editingDoc = null;
+      state.editingParticipantsId = null;
       state.tab = "live";
       state.confirmDeleteId = null;
       state.confirmCleanupId = null;
@@ -2175,12 +2695,36 @@ document.addEventListener("click", (event) => {
       void pollLiveOnce({ autoLaunch: !state.daemonRunning, forceRender: true });
       break;
     case "switch-history":
+      if (state.editingDoc && state.editingDoc.draft !== state.editingDoc.original) {
+        state.editingDoc = { ...state.editingDoc, confirmDiscard: true };
+        render();
+        break;
+      }
+      state.editingDoc = null;
+      state.editingParticipantsId = null;
       state.tab = "history";
       state.historyDetailOpen = false;
       state.confirmDeleteId = null;
       state.confirmCleanupId = null;
       render();
       break;
+    case "add-draft-participant": {
+      const tokens = parseParticipantTokens(state.draftParticipantInput);
+      if (tokens.length > 0) {
+        state.draftParticipants = appendParticipantList(state.draftParticipants, tokens);
+        state.draftParticipantInput = "";
+        render();
+      }
+      break;
+    }
+    case "remove-draft-participant": {
+      const idx = Number(target.dataset.idx);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.draftParticipants.length) {
+        state.draftParticipants = state.draftParticipants.filter((_, i) => i !== idx);
+        render();
+      }
+      break;
+    }
     case "dismiss-error":
       state.bannerError = null;
       render();
@@ -2240,6 +2784,9 @@ document.addEventListener("click", (event) => {
     case "start":
       void handleStartRecording();
       break;
+    case "toggle-mic-mute":
+      void handleToggleDualMicMute();
+      break;
     case "stop":
       void handleStopRecording();
       break;
@@ -2268,9 +2815,116 @@ document.addEventListener("click", (event) => {
     case "close-detail":
       closeMeetingDetail();
       break;
-    case "detail-tab":
-      state.detailTab = target.dataset.tab === "transcript" ? "transcript" : "notes";
+    case "detail-tab": {
+      const nextTab = target.dataset.tab === "transcript" ? "transcript" : "notes";
+      if (state.editingDoc && state.editingDoc.kind !== nextTab) {
+        if (state.editingDoc.draft !== state.editingDoc.original) {
+          state.editingDoc = { ...state.editingDoc, confirmDiscard: true };
+          render();
+          break;
+        }
+        state.editingDoc = null;
+      }
+      state.detailTab = nextTab;
       render();
+      break;
+    }
+    case "start-edit-participants":
+      if (state.selectedDetail && state.selectedDetail.summary.id === id) {
+        state.editingParticipantsId = id ?? null;
+        state.detailParticipantsDraft = [...(state.selectedDetail.participants ?? [])];
+        state.detailParticipantInput = "";
+        render();
+      }
+      break;
+    case "add-detail-participant": {
+      const tokens = parseParticipantTokens(state.detailParticipantInput);
+      if (tokens.length > 0) {
+        state.detailParticipantsDraft = appendParticipantList(state.detailParticipantsDraft, tokens);
+        state.detailParticipantInput = "";
+        render();
+      }
+      break;
+    }
+    case "remove-detail-participant": {
+      const idx = Number(target.dataset.idx);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.detailParticipantsDraft.length) {
+        state.detailParticipantsDraft = state.detailParticipantsDraft.filter((_, i) => i !== idx);
+        render();
+      }
+      break;
+    }
+    case "cancel-edit-participants":
+      state.editingParticipantsId = null;
+      state.detailParticipantsDraft = [];
+      state.detailParticipantInput = "";
+      render();
+      break;
+    case "save-participants":
+      if (id) void handleSaveParticipants(id);
+      break;
+    case "refine-participants": {
+      const detailSummary = state.selectedDetail?.summary;
+      const m =
+        state.recentMeetings.find((x) => x.id === id) ??
+        (detailSummary?.id === id ? detailSummary : undefined);
+      if (m) void handleSendToAgent(m, { target: "new", mode: "refine_participants" });
+      break;
+    }
+    case "start-edit-doc":
+      if (state.selectedDetail) {
+        const kind = state.detailTab;
+        const text = kind === "notes" ? state.selectedDetail.notes : state.selectedDetail.transcript;
+        state.editingDoc = {
+          meetingId: state.selectedDetail.summary.id,
+          kind,
+          draft: text,
+          original: text,
+          preview: false,
+          findText: "",
+          replaceText: "",
+          alsoReplaceTranscript: kind === "notes" && state.selectedDetail.summary.hasTranscript,
+          pendingSiblingReplacements: [],
+          confirmDiscard: false,
+        };
+        render();
+      }
+      break;
+    case "editor-mode":
+      if (state.editingDoc) {
+        state.editingDoc = {
+          ...state.editingDoc,
+          preview: target.dataset.mode === "preview",
+        };
+        render();
+      }
+      break;
+    case "editor-replace-all":
+      handleEditorReplaceAll();
+      break;
+    case "save-edit-doc":
+      void handleSaveEditDoc();
+      break;
+    case "cancel-edit-doc":
+      if (state.editingDoc) {
+        if (state.editingDoc.draft !== state.editingDoc.original) {
+          state.editingDoc = { ...state.editingDoc, confirmDiscard: true };
+          render();
+        } else {
+          state.editingDoc = null;
+          render();
+        }
+      }
+      break;
+    case "confirm-discard-edit":
+      state.editingDoc = null;
+      render();
+      break;
+    case "keep-editing-doc":
+      if (state.editingDoc) {
+        state.editingDoc = { ...state.editingDoc, confirmDiscard: false };
+        render();
+      }
       break;
     case "copy-active":
       if (state.selectedDetail) {
@@ -2348,6 +3002,7 @@ app.ontoolresult = (result) => {
     settings?: {
       audioRetentionPolicy?: "manual" | "after_notes" | "days_7";
       uiLanguage?: UiLang;
+      rememberedParticipants?: string[];
     };
     snapshot?: RecorderSnapshot | null;
     recentMeetings?: MeetingSummary[];
@@ -2366,6 +3021,11 @@ app.ontoolresult = (result) => {
     data.settings?.audioRetentionPolicy === "days_7"
   ) {
     state.audioRetentionPolicy = data.settings.audioRetentionPolicy;
+  }
+  if (Array.isArray(data.settings?.rememberedParticipants)) {
+    state.rememberedParticipants = data.settings.rememberedParticipants.filter(
+      (x): x is string => typeof x === "string",
+    );
   }
   if (data.snapshot) state.snapshot = data.snapshot;
   if (Array.isArray(data.recentMeetings)) state.recentMeetings = data.recentMeetings;

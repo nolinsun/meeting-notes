@@ -8,7 +8,8 @@
 
 **Meeting Notes** is a local meeting recorder, dual-track speaker timeline generator, and structured Markdown notes plugin for **Google Antigravity**:
 
-- **Dual-Track & Mic-Only Capture**: Record global macOS system audio alongside your microphone (compatible with Zoom, Google Meet, Microsoft Teams, Feishu/Lark, Tencent Meeting, and browser calls), or record microphone-only voice notes.
+- **Dual-Track & Mic-Only Capture**: Record global macOS system audio alongside your microphone (with pre-start/live mic mute and device/headphone switch recovery), or record microphone-only voice notes.
+- **Participants Roster & Inline Editing**: Add participants before or after meetings for accurate name grounding and fast text-only refinement, and edit saved notes or transcripts directly with built-in Find & Replace.
 - **No Prebuilt Unsigned Binaries (Local Setup)**: To keep the plugin clean and avoid Apple Gatekeeper quarantine prompts, no precompiled `.app` or `.node` binaries are bundled. Click **Initialize Local Recorder** in the side pane on first use (about 20–40 seconds) to compile `MeetingRecorder.app` locally into your plugin data directory (`${PLUGIN_DATA}/bin/`).
 - **Bilingual UI (EN / 中文)**: Switch between **English** (default) and **Chinese** anytime from the top bar; preference is saved locally per workspace profile.
 - **Background Daemon & Resumable Transcription**: Recording continues reliably in the background across Antigravity conversation switches and handles device changes or lid-close finalization. Trigger `meeting-notes` from the side pane to transcribe chunks with checkpoints and render full GFM Markdown notes.

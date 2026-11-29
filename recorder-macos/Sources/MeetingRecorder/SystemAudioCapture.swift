@@ -155,6 +155,8 @@ private final class HALRetirementRegistry: @unchecked Sendable {
 }
 
 final class SystemAudioCapture: @unchecked Sendable {
+    static let recoveryRetryDelays: [TimeInterval] = [0.30, 0.50, 0.70, 0.90, 1.10, 1.30]
+
     private let onSamples: @Sendable ([Float], UInt64) -> Void
     private let onLevel: @Sendable (Double) -> Void
     private let onGap: @Sendable (Double, Double, String) -> Void
@@ -180,6 +182,11 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var activeGeneration: TapGenerationContext?
     private var nextGenerationId: Int = 0
     private var outputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var tapFormatListenerBlock: AudioObjectPropertyListenerBlock?
+    private var tapFormatListenerTapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    private var outputSampleRateListenerBlock: AudioObjectPropertyListenerBlock?
+    private var outputSampleRateListenerDeviceID: AudioDeviceID = AudioObjectID(kAudioObjectUnknown)
+    private var activeOutputDeviceID: AudioDeviceID?
     private var livenessTimer: DispatchSourceTimer?
 
     private let captureQueue = AudioCaptureQueue<TapGenerationContext>(capacity: 256)
@@ -192,6 +199,8 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var hasStartedTapOnce = false
     private var isRunning = false
     private var isReconfiguring = false
+    private var reconfigureSeq: UInt64 = 0
+    private var pendingDebounceResets: Int = 0
     private var smoothedLevel: Double = 0.0
 
     // Per-session permission / silence tracker.
@@ -282,9 +291,15 @@ final class SystemAudioCapture: @unchecked Sendable {
                 return Self.defaultOutputDeviceName()
             } catch {
                 isRunning = false
+                isReconfiguring = false
+                reconfigureSeq = 0
+                pendingDebounceResets = 0
+                activeOutputDeviceID = nil
                 hasStartedTapOnce = false
                 stopLivenessTimerOnLifecycleQueue()
                 removeOutputDeviceListenerOnLifecycleQueue()
+                removeTapFormatListenerOnLifecycleQueue()
+                removeOutputSampleRateListenerOnLifecycleQueue()
                 cleanupTapHardwareOnLifecycleQueue()
                 if updateGlobalPermissionOnStart {
                     statusPublishLock.withLock {
@@ -309,8 +324,13 @@ final class SystemAudioCapture: @unchecked Sendable {
             let started = hasStartedTapOnce
             isRunning = false
             isReconfiguring = false
+            reconfigureSeq = 0
+            pendingDebounceResets = 0
+            activeOutputDeviceID = nil
             stopLivenessTimerOnLifecycleQueue()
             removeOutputDeviceListenerOnLifecycleQueue()
+            removeTapFormatListenerOnLifecycleQueue()
+            removeOutputSampleRateListenerOnLifecycleQueue()
             stopIOOnLifecycleQueue()
             return (activeGeneration, started)
         }
@@ -504,6 +524,10 @@ final class SystemAudioCapture: @unchecked Sendable {
             )
         }
 
+        let curOutID = Self.defaultOutputDeviceID()
+        self.activeOutputDeviceID = curOutID
+        installTapFormatListenerOnLifecycleQueue(tapID: newTapID)
+        installOutputSampleRateListenerOnLifecycleQueue(deviceID: curOutID)
         onOutputDeviceChanged(Self.defaultOutputDeviceName())
     }
 
@@ -546,6 +570,8 @@ final class SystemAudioCapture: @unchecked Sendable {
     }
 
     private func destroyHardwareObjectsOnLifecycleQueue() {
+        removeTapFormatListenerOnLifecycleQueue()
+        removeOutputSampleRateListenerOnLifecycleQueue()
         if aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
             let agg = aggregateDeviceID
             aggregateDeviceID = AudioObjectID(kAudioObjectUnknown)
@@ -613,6 +639,118 @@ final class SystemAudioCapture: @unchecked Sendable {
         }
     }
 
+    private func installTapFormatListenerOnLifecycleQueue(tapID targetTapID: AudioObjectID) {
+        removeTapFormatListenerOnLifecycleQueue()
+        guard targetTapID != AudioObjectID(kAudioObjectUnknown) else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.lifecycleQueue.async { [weak self] in
+                guard let self, self.isRunning, self.tapID == targetTapID else { return }
+                guard let newASBD = try? Self.readTapFormat(tapID: targetTapID),
+                      let curASBD = self.activeGeneration?.sourceASBD,
+                      !Self.asbdMatches(newASBD, curASBD)
+                else {
+                    return
+                }
+                self.triggerRecovery(reason: "system_audio_format_changed")
+            }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            targetTapID,
+            &addr,
+            listenerQueue,
+            block
+        )
+        if status == noErr {
+            tapFormatListenerBlock = block
+            tapFormatListenerTapID = targetTapID
+        }
+    }
+
+    private func removeTapFormatListenerOnLifecycleQueue() {
+        guard let block = tapFormatListenerBlock,
+              tapFormatListenerTapID != AudioObjectID(kAudioObjectUnknown)
+        else {
+            tapFormatListenerBlock = nil
+            tapFormatListenerTapID = AudioObjectID(kAudioObjectUnknown)
+            return
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(
+            tapFormatListenerTapID,
+            &addr,
+            listenerQueue,
+            block
+        )
+        tapFormatListenerBlock = nil
+        tapFormatListenerTapID = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    private func installOutputSampleRateListenerOnLifecycleQueue(deviceID: AudioDeviceID?) {
+        removeOutputSampleRateListenerOnLifecycleQueue()
+        guard let devID = deviceID, devID != AudioObjectID(kAudioObjectUnknown) else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.lifecycleQueue.async { [weak self] in
+                guard let self, self.isRunning, self.outputSampleRateListenerDeviceID == devID else { return }
+                guard let rate = Self.nominalSampleRate(of: devID),
+                      let curRate = self.activeGeneration?.sourceASBD.mSampleRate,
+                      abs(rate - curRate) >= 1.0
+                else {
+                    return
+                }
+                self.triggerRecovery(reason: "system_audio_format_changed")
+            }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            devID,
+            &addr,
+            listenerQueue,
+            block
+        )
+        if status == noErr {
+            outputSampleRateListenerBlock = block
+            outputSampleRateListenerDeviceID = devID
+        }
+    }
+
+    private func removeOutputSampleRateListenerOnLifecycleQueue() {
+        guard let block = outputSampleRateListenerBlock,
+              outputSampleRateListenerDeviceID != AudioObjectID(kAudioObjectUnknown)
+        else {
+            outputSampleRateListenerBlock = nil
+            outputSampleRateListenerDeviceID = AudioDeviceID(kAudioObjectUnknown)
+            return
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(
+            outputSampleRateListenerDeviceID,
+            &addr,
+            listenerQueue,
+            block
+        )
+        outputSampleRateListenerBlock = nil
+        outputSampleRateListenerDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    }
+
     private func startLivenessTimerOnLifecycleQueue() {
         stopLivenessTimerOnLifecycleQueue()
         let timer = DispatchSource.makeTimerSource(queue: lifecycleQueue)
@@ -640,8 +778,19 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     private func triggerRecovery(reason: String, outageStartOverride: Double? = nil) {
         lifecycleQueue.async { [weak self] in
-            guard let self, self.isRunning, !self.isReconfiguring else { return }
+            guard let self, self.isRunning else { return }
+            self.reconfigureSeq &+= 1
+            if self.isReconfiguring {
+                self.queueLock.withLock {
+                    if self.activeOutageReason == nil {
+                        self.activeOutageReason = reason
+                    }
+                }
+                return
+            }
             self.isReconfiguring = true
+            self.pendingDebounceResets = 0
+            let seq = self.reconfigureSeq
             let nowUp = ProcessInfo.processInfo.systemUptime
             let gapStartUptime = outageStartOverride.map { min($0, nowUp) } ?? nowUp
             let prevGen = self.activeGeneration
@@ -666,30 +815,61 @@ final class SystemAudioCapture: @unchecked Sendable {
                 self.enqueueFlushGeneration(prevGen)
             }
 
-            self.attemptRestartOnLifecycleQueue(gapStartUptime: gapStartUptime, gapReason: reason, attempt: 1)
+            self.attemptRestartOnLifecycleQueue(
+                gapStartUptime: gapStartUptime,
+                gapReason: reason,
+                attemptIndex: 0,
+                observedSeq: seq
+            )
         }
     }
 
-    private func attemptRestartOnLifecycleQueue(gapStartUptime: Double, gapReason: String, attempt: Int) {
-        let delay: TimeInterval = attempt == 1 ? 0.30 : 0.60
+    private func attemptRestartOnLifecycleQueue(
+        gapStartUptime: Double,
+        gapReason: String,
+        attemptIndex: Int,
+        observedSeq: UInt64
+    ) {
+        let delay = Self.recoveryRetryDelays[min(attemptIndex, Self.recoveryRetryDelays.count - 1)]
         lifecycleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             guard self.isRunning else {
                 self.isReconfiguring = false
                 return
             }
+            if self.reconfigureSeq != observedSeq && self.pendingDebounceResets < 3 {
+                self.pendingDebounceResets += 1
+                self.attemptRestartOnLifecycleQueue(
+                    gapStartUptime: gapStartUptime,
+                    gapReason: gapReason,
+                    attemptIndex: 0,
+                    observedSeq: self.reconfigureSeq
+                )
+                return
+            }
+            let seqAtAttempt = self.reconfigureSeq
             do {
                 try self.startTapOnLifecycleQueue()
                 // Outage stays open until a usable buffer from the new generation is processed (P1-3).
                 self.isReconfiguring = false
+                self.pendingDebounceResets = 0
             } catch {
-                if attempt < 2 {
-                    self.attemptRestartOnLifecycleQueue(gapStartUptime: gapStartUptime, gapReason: gapReason, attempt: attempt + 1)
+                if attemptIndex + 1 < Self.recoveryRetryDelays.count {
+                    self.attemptRestartOnLifecycleQueue(
+                        gapStartUptime: gapStartUptime,
+                        gapReason: gapReason,
+                        attemptIndex: attemptIndex + 1,
+                        observedSeq: seqAtAttempt
+                    )
                 } else {
                     self.isReconfiguring = false
+                    self.pendingDebounceResets = 0
                     self.isRunning = false
+                    self.activeOutputDeviceID = nil
                     self.stopLivenessTimerOnLifecycleQueue()
                     self.removeOutputDeviceListenerOnLifecycleQueue()
+                    self.removeTapFormatListenerOnLifecycleQueue()
+                    self.removeOutputSampleRateListenerOnLifecycleQueue()
                     self.cleanupTapHardwareOnLifecycleQueue()
                     // Keep outage open until session stop() and serialize level=0 + tap_failed under statusPublishLock (P1-3).
                     self.statusPublishLock.withLock {
@@ -1350,6 +1530,29 @@ final class SystemAudioCapture: @unchecked Sendable {
             dstList[i].mDataByteSize = UInt32(srcBytes)
         }
         return pcmBuffer
+    }
+
+    static func asbdMatches(_ lhs: AudioStreamBasicDescription, _ rhs: AudioStreamBasicDescription) -> Bool {
+        abs(lhs.mSampleRate - rhs.mSampleRate) < 1.0 &&
+        lhs.mFormatID == rhs.mFormatID &&
+        lhs.mFormatFlags == rhs.mFormatFlags &&
+        lhs.mBytesPerFrame == rhs.mBytesPerFrame &&
+        lhs.mChannelsPerFrame == rhs.mChannelsPerFrame &&
+        lhs.mBitsPerChannel == rhs.mBitsPerChannel
+    }
+
+    static func nominalSampleRate(of deviceID: AudioDeviceID) -> Double? {
+        guard deviceID != AudioObjectID(kAudioObjectUnknown), deviceID != 0 else { return nil }
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate)
+        guard status == noErr, rate.isFinite, rate > 0 else { return nil }
+        return Double(rate)
     }
 
     static func defaultOutputDeviceID() -> AudioDeviceID? {
@@ -2092,6 +2295,23 @@ final class SystemAudioCapture: @unchecked Sendable {
               elapsedExpiredNs < 25_000_000
         else {
             throw NSError(domain: "SystemAudioSelfTest", code: -31, userInfo: [NSLocalizedDescriptionKey: "Expired probePermission failed: res=\(expiredRes11) teardown=\(teardownCount11.get()) ns=\(elapsedExpiredNs)"])
+        }
+
+        // 12. Bluetooth/headphone recovery backoff & ASBD format-change detection checks.
+        let totalRetryBudget = SystemAudioCapture.recoveryRetryDelays.reduce(0, +)
+        guard SystemAudioCapture.recoveryRetryDelays.count >= 5, totalRetryBudget >= 4.0 else {
+            throw NSError(domain: "SystemAudioSelfTest", code: -32, userInfo: [NSLocalizedDescriptionKey: "Insufficient recovery retry budget: \(totalRetryBudget)"])
+        }
+        let baseASBD = stereoFormat.streamDescription.pointee
+        var rateChangedASBD = baseASBD
+        rateChangedASBD.mSampleRate = 24_000
+        var channelChangedASBD = baseASBD
+        channelChangedASBD.mChannelsPerFrame = 1
+        guard SystemAudioCapture.asbdMatches(baseASBD, baseASBD),
+              !SystemAudioCapture.asbdMatches(baseASBD, rateChangedASBD),
+              !SystemAudioCapture.asbdMatches(baseASBD, channelChangedASBD)
+        else {
+            throw NSError(domain: "SystemAudioSelfTest", code: -33, userInfo: [NSLocalizedDescriptionKey: "ASBD comparison failed to detect sample-rate or channel change"])
         }
     }
 }

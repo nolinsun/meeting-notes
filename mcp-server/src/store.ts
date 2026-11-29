@@ -46,6 +46,10 @@ const MAX_VIEW_FIELD_JSON_BYTES = 240_000;
 const DEFAULT_MODEL_ENVELOPE_BUDGET_BYTES = 850_000;
 const COMPACT_TEXT_THRESHOLD_BYTES = 32_768;
 const MAX_MEETING_TITLE_CHARS = 500;
+const PARTICIPANTS_FILE_NAME = "participants.json";
+const MAX_PARTICIPANTS = 100;
+const MAX_PARTICIPANT_CHARS = 100;
+const MAX_REMEMBERED_PARTICIPANTS = 50;
 const REVISION_HASH_MAX_BYTES = 256 * 1024;
 
 function openSafeReadFlags(): number {
@@ -127,6 +131,7 @@ export interface MeetingForModel {
   missingChunkIds: string[];
   hasFullTranscript: boolean;
   hasNotes: boolean;
+  participants: string[];
   transcriptPath: string;
   notesPath: string;
   partialTranscriptPaths: Record<string, string>;
@@ -153,6 +158,7 @@ export interface MeetingViewDetail {
   summary: MeetingSummary;
   manifest: MeetingViewManifest;
   speakerStats?: SpeakerStats;
+  participants: string[];
   transcribedChunkIds: string[];
   missingChunkIds: string[];
   transcript: string;
@@ -181,6 +187,7 @@ export type UiLanguage = "en" | "zh";
 export interface PluginSettings {
   audioRetentionPolicy: AudioRetentionPolicy;
   uiLanguage: UiLanguage;
+  rememberedParticipants: string[];
 }
 
 export interface NotesJobRecord {
@@ -201,6 +208,7 @@ const VALID_UI_LANGUAGES = new Set<UiLanguage>(["en", "zh"]);
 const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   audioRetentionPolicy: "manual",
   uiLanguage: "en",
+  rememberedParticipants: [],
 };
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const NOTES_JOB_IDLE_TTL_MS = 15 * 60_000;
@@ -681,22 +689,70 @@ export class MeetingStore {
     }
   }
 
+  private normalizeParticipantList(
+    raw: unknown,
+    options?: { maxCount?: number; strict?: boolean },
+  ): string[] {
+    const maxCount = options?.maxCount ?? MAX_PARTICIPANTS;
+    const strict = options?.strict === true;
+    if (!Array.isArray(raw)) {
+      if (strict) {
+        throw new Error("参会人员参数必须为字符串数组");
+      }
+      return [];
+    }
+    if (strict && raw.length > maxCount) {
+      throw new Error(`参会人员数量超出上限（最多 ${maxCount} 人）`);
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== "string") {
+        if (strict) {
+          throw new Error("参会人员名称必须为字符串");
+        }
+        continue;
+      }
+      const normalized = item.replace(/[\r\n\t]+/g, " ").trim();
+      if (!normalized) continue;
+      if (!isWellFormedUnicode(normalized)) {
+        if (strict) {
+          throw new Error("参会人员名称包含非法未配对 Unicode 代理字符");
+        }
+        continue;
+      }
+      if (normalized.length > MAX_PARTICIPANT_CHARS) {
+        if (strict) {
+          throw new Error(`单个参会人员名称过长（上限 ${MAX_PARTICIPANT_CHARS} 字符）`);
+        }
+        continue;
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+        if (out.length >= maxCount) break;
+      }
+    }
+    return out;
+  }
+
   getSettings(): PluginSettings {
     if (this.enforceDataDirNotSymlink) {
       const dataLst = lstatIfExists(this.dataDir);
       if (!dataLst || dataLst.isSymbolicLink() || !dataLst.isDirectory()) {
-        return { ...DEFAULT_PLUGIN_SETTINGS };
+        return { ...DEFAULT_PLUGIN_SETTINGS, rememberedParticipants: [] };
       }
     }
     const filePath = this.settingsPath();
     const lst = lstatIfExists(filePath);
     if (!lst || lst.isSymbolicLink() || !lst.isFile()) {
-      return { ...DEFAULT_PLUGIN_SETTINGS };
+      return { ...DEFAULT_PLUGIN_SETTINGS, rememberedParticipants: [] };
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
         audioRetentionPolicy?: unknown;
         uiLanguage?: unknown;
+        rememberedParticipants?: unknown;
       };
       const audioRetentionPolicy =
         parsed &&
@@ -710,11 +766,15 @@ export class MeetingStore {
         VALID_UI_LANGUAGES.has(parsed.uiLanguage as UiLanguage)
           ? (parsed.uiLanguage as UiLanguage)
           : DEFAULT_PLUGIN_SETTINGS.uiLanguage;
-      return { audioRetentionPolicy, uiLanguage };
+      const rememberedParticipants = this.normalizeParticipantList(
+        parsed?.rememberedParticipants,
+        { maxCount: MAX_REMEMBERED_PARTICIPANTS, strict: false },
+      );
+      return { audioRetentionPolicy, uiLanguage, rememberedParticipants };
     } catch {
       // Corrupt or unreadable settings safely fall back to defaults.
     }
-    return { ...DEFAULT_PLUGIN_SETTINGS };
+    return { ...DEFAULT_PLUGIN_SETTINGS, rememberedParticipants: [] };
   }
 
   setSettings(next: Partial<PluginSettings>): PluginSettings {
@@ -722,6 +782,13 @@ export class MeetingStore {
     const audioRetentionPolicy =
       next.audioRetentionPolicy !== undefined ? next.audioRetentionPolicy : current.audioRetentionPolicy;
     const uiLanguage = next.uiLanguage !== undefined ? next.uiLanguage : current.uiLanguage;
+    const rememberedParticipants =
+      next.rememberedParticipants !== undefined
+        ? this.normalizeParticipantList(next.rememberedParticipants, {
+            maxCount: MAX_REMEMBERED_PARTICIPANTS,
+            strict: false,
+          })
+        : current.rememberedParticipants;
     if (!VALID_RETENTION_POLICIES.has(audioRetentionPolicy)) {
       throw new Error(`非法原音频留存策略: ${String(audioRetentionPolicy)}`);
     }
@@ -734,7 +801,7 @@ export class MeetingStore {
     if (targetLst && (targetLst.isSymbolicLink() || !targetLst.isFile())) {
       throw new Error(`拒绝写入符号链接或非普通设置文件: ${targetPath}`);
     }
-    const saved: PluginSettings = { audioRetentionPolicy, uiLanguage };
+    const saved: PluginSettings = { audioRetentionPolicy, uiLanguage, rememberedParticipants };
     const tmpPath = path.join(this.dataDir, `.settings.json.${crypto.randomUUID()}.tmp`);
     try {
       fs.writeFileSync(tmpPath, `${JSON.stringify(saved, null, 2)}\n`, {
@@ -4742,6 +4809,7 @@ export class MeetingStore {
         missingChunkIds,
         hasFullTranscript,
         hasNotes,
+        participants: this.readParticipants(meetingId),
         transcriptPath,
         notesPath,
         partialTranscriptPaths: partialMap,
@@ -4914,6 +4982,7 @@ export class MeetingStore {
   ): string {
     const notesSig = this.hashMeetingFilePrefixByFd(meetingId, null, "notes.md");
     const transcriptSig = this.hashMeetingFilePrefixByFd(meetingId, null, "transcript.md");
+    const participantsSig = this.hashMeetingFilePrefixByFd(meetingId, null, PARTICIPANTS_FILE_NAME);
 
     const partialItems: string[] = [];
     for (const id of transcribedChunkIds) {
@@ -4956,6 +5025,7 @@ export class MeetingStore {
           timelinesSig: timelinesItems.join("|"),
           notesSig,
           transcriptSig,
+          participantsSig,
           partialsSig,
         }),
       )
@@ -5067,6 +5137,7 @@ export class MeetingStore {
         audioCleaned: summary.audioCleaned,
       }),
       ...(speakerStats ? { speakerStats } : {}),
+      participants: this.readParticipants(meetingId),
       transcribedChunkIds,
       missingChunkIds,
       transcript,
@@ -5681,6 +5752,143 @@ export class MeetingStore {
       });
       return updatedManifest;
     });
+  }
+
+  readParticipants(meetingId: string): string[] {
+    const res = this.readMeetingFileByFd(meetingId, null, PARTICIPANTS_FILE_NAME, {
+      maxReadBytes: 256 * 1024,
+      allowTruncate: false,
+    });
+    if (res.kind !== "ok") {
+      return [];
+    }
+    try {
+      const parsed = JSON.parse(res.content) as unknown;
+      if (Array.isArray(parsed)) {
+        return this.normalizeParticipantList(parsed, { strict: false });
+      }
+      if (isPlainRecord(parsed) && Array.isArray(parsed.participants)) {
+        return this.normalizeParticipantList(parsed.participants, { strict: false });
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+    return [];
+  }
+
+  setParticipants(
+    meetingId: string,
+    rawParticipants: string[],
+  ): {
+    participants: string[];
+    rememberedParticipants: string[];
+    revision: string;
+  } {
+    const participants = this.normalizeParticipantList(rawParticipants, {
+      maxCount: MAX_PARTICIPANTS,
+      strict: true,
+    });
+    this.withMeetingWriteLock(meetingId, () => {
+      const dir = this.resolveMeetingDir(meetingId);
+      this.readManifest(meetingId);
+      const participantsPath = path.join(dir, PARTICIPANTS_FILE_NAME);
+      const existing = lstatIfExists(participantsPath);
+      if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+        throw new Error(`拒绝覆盖符号链接或非普通参会人员文件: ${PARTICIPANTS_FILE_NAME}`);
+      }
+      const payload = `${JSON.stringify({ schemaVersion: 1, participants }, null, 2)}\n`;
+      this.atomicWriteFile(participantsPath, payload);
+    });
+
+    let rememberedParticipants = this.getSettings().rememberedParticipants;
+    if (participants.length > 0) {
+      const merged = this.normalizeParticipantList([...participants, ...rememberedParticipants], {
+        maxCount: MAX_REMEMBERED_PARTICIPANTS,
+        strict: false,
+      });
+      rememberedParticipants = this.setSettings({ rememberedParticipants: merged }).rememberedParticipants;
+    }
+
+    return {
+      participants,
+      rememberedParticipants,
+      revision: this.getMeetingRevision(meetingId).revision,
+    };
+  }
+
+  editMeetingText(params: {
+    meetingId: string;
+    kind: "notes" | "transcript";
+    content: string;
+    syncReplacements?: Array<{ find: string; replace: string }>;
+  }): {
+    savedPath: string;
+    kind: "notes" | "transcript";
+    siblingReplacementsCount: number;
+    revision: string;
+  } {
+    if (!isWellFormedUnicode(params.content)) {
+      throw new Error("文本内容包含非法未配对 Unicode 代理字符");
+    }
+    if (Buffer.byteLength(params.content, "utf8") > MAX_SAFE_TEXT_READ_BYTES) {
+      throw new Error(`文本内容超出安全大小上限 (${MAX_SAFE_TEXT_READ_BYTES} B)`);
+    }
+
+    const saved = this.saveResult({
+      meetingId: params.meetingId,
+      kind: params.kind === "notes" ? "notes" : "full_transcript",
+      content: params.content,
+      manageLease: false,
+    });
+
+    let siblingReplacementsCount = 0;
+    if (
+      params.kind === "notes" &&
+      Array.isArray(params.syncReplacements) &&
+      params.syncReplacements.length > 0
+    ) {
+      const validPairs = params.syncReplacements.filter(
+        (pair) =>
+          pair &&
+          typeof pair.find === "string" &&
+          pair.find.length > 0 &&
+          typeof pair.replace === "string" &&
+          pair.find !== pair.replace &&
+          isWellFormedUnicode(pair.find) &&
+          isWellFormedUnicode(pair.replace),
+      );
+      if (validPairs.length > 0) {
+        const res = this.readMeetingFileByFd(params.meetingId, null, "transcript.md", {
+          maxReadBytes: MAX_SAFE_TEXT_READ_BYTES,
+          allowTruncate: false,
+        });
+        if (res.kind === "ok") {
+          let updatedTranscript = res.content;
+          for (const pair of validPairs) {
+            const parts = updatedTranscript.split(pair.find);
+            if (parts.length > 1) {
+              siblingReplacementsCount += parts.length - 1;
+              updatedTranscript = parts.join(pair.replace);
+            }
+          }
+          if (siblingReplacementsCount > 0) {
+            this.saveResult({
+              meetingId: params.meetingId,
+              kind: "full_transcript",
+              content: updatedTranscript,
+              manageLease: false,
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      savedPath: saved.savedPath,
+      kind: params.kind,
+      siblingReplacementsCount,
+      revision: this.getMeetingRevision(params.meetingId).revision,
+    };
   }
 
   private collectOwnedLiveTargets(

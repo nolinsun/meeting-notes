@@ -148,24 +148,134 @@ try {
     assert.deepEqual(store.getSettings(), {
       audioRetentionPolicy: "manual",
       uiLanguage: "en",
+      rememberedParticipants: [],
     });
 
     const afterLang = store.setSettings({ uiLanguage: "zh" });
     assert.deepEqual(afterLang, {
       audioRetentionPolicy: "manual",
       uiLanguage: "zh",
+      rememberedParticipants: [],
     });
 
     const afterPolicy = store.setSettings({ audioRetentionPolicy: "days_7" });
     assert.deepEqual(afterPolicy, {
       audioRetentionPolicy: "days_7",
       uiLanguage: "zh",
+      rememberedParticipants: [],
     });
 
     assert.deepEqual(store.getSettings(), {
       audioRetentionPolicy: "days_7",
       uiLanguage: "zh",
+      rememberedParticipants: [],
     });
+  });
+
+  test("MeetingStore setParticipants persists roster, auto-remembers names, and updates revision", () => {
+    const dataDir = path.join(tempWorkDir, "participants-data");
+    const meetingsDir = path.join(dataDir, "meetings");
+    const meetingId = "mtg_part_001";
+    const meetingDir = path.join(meetingsDir, meetingId);
+    fs.mkdirSync(path.join(meetingDir, "chunks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(meetingDir, "manifest.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: meetingId,
+        title: "Sync Meeting",
+        mode: "dual",
+        appTarget: "all_system",
+        status: "recorded",
+        createdAt: "2026-11-29T08:00:00Z",
+        totalDurationSec: 12,
+        chunks: [],
+        gaps: [],
+        audioCleaned: false,
+      }),
+      "utf8",
+    );
+
+    const store = new MeetingStore(meetingsDir, dataDir);
+    const revBefore = store.getMeetingRevision(meetingId).revision;
+    const saved1 = store.setParticipants(meetingId, [" Alice ", "Bob\nSmith", "Alice", ""]);
+    assert.deepEqual(saved1.participants, ["Alice", "Bob Smith"]);
+    assert.deepEqual(saved1.rememberedParticipants, ["Alice", "Bob Smith"]);
+    assert.notEqual(saved1.revision, revBefore);
+
+    const saved2 = store.setParticipants(meetingId, ["Charlie", "Alice"]);
+    assert.deepEqual(saved2.participants, ["Charlie", "Alice"]);
+    assert.deepEqual(saved2.rememberedParticipants, ["Charlie", "Alice", "Bob Smith"]);
+    assert.deepEqual(store.getMeetingView(meetingId).participants, ["Charlie", "Alice"]);
+    assert.deepEqual(store.getMeetingForModel(meetingId).participants, ["Charlie", "Alice"]);
+  });
+
+  test("MeetingStore editMeetingText saves notes, syncs replacements to transcript, and guards active recordings", () => {
+    const dataDir = path.join(tempWorkDir, "edit-text-data");
+    const meetingsDir = path.join(dataDir, "meetings");
+    const meetingId = "mtg_edit_001";
+    const meetingDir = path.join(meetingsDir, meetingId);
+    fs.mkdirSync(path.join(meetingDir, "chunks"), { recursive: true });
+    const manifestPath = path.join(meetingDir, "manifest.json");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        id: meetingId,
+        title: "Design Review",
+        mode: "mic",
+        appTarget: "mic_only",
+        status: "recording",
+        createdAt: "2026-11-29T08:10:00Z",
+        totalDurationSec: 0,
+        chunks: [],
+        gaps: [],
+        audioCleaned: false,
+      }),
+      "utf8",
+    );
+
+    const store = new MeetingStore(meetingsDir, dataDir);
+    assert.throws(
+      () => store.editMeetingText({ meetingId, kind: "notes", content: "# Notes" }),
+      /recording/,
+    );
+
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        id: meetingId,
+        title: "Design Review",
+        mode: "mic",
+        appTarget: "mic_only",
+        status: "recorded",
+        createdAt: "2026-11-29T08:10:00Z",
+        totalDurationSec: 15,
+        chunks: [],
+        gaps: [],
+        audioCleaned: false,
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(meetingDir, "transcript.md"),
+      "[00:01] 张山：请张山明天发版。\n[00:05] 李四：收到，张山。",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(meetingDir, "notes.md"), "负责人：张山", "utf8");
+
+    const res = store.editMeetingText({
+      meetingId,
+      kind: "notes",
+      content: "负责人：张三",
+      syncReplacements: [{ find: "张山", replace: "张三" }],
+    });
+    assert.equal(res.kind, "notes");
+    assert.equal(res.siblingReplacementsCount, 3);
+    const view = store.getMeetingView(meetingId);
+    assert.equal(view.notes, "负责人：张三");
+    assert.equal(view.transcript, "[00:01] 张三：请张三明天发版。\n[00:05] 李四：收到，张三。");
   });
 
   console.log(`\nAll ${passed} native-fallback & settings test suites passed.`);

@@ -303,7 +303,7 @@ final class UnixSocketServer: @unchecked Sendable {
         case ("POST", "/v1/sessions/start"):
             let startReq: StartSessionRequest
             if request.body.isEmpty {
-                startReq = StartSessionRequest(mode: "mic", title: nil, idempotencyKey: nil, chunkSec: nil, appTarget: nil)
+                startReq = StartSessionRequest(mode: "mic", title: nil, idempotencyKey: nil, chunkSec: nil, appTarget: nil, micMuted: nil)
             } else if let decoded = try? JSONDecoder().decode(StartSessionRequest.self, from: request.body) {
                 startReq = decoded
             } else {
@@ -350,6 +350,27 @@ final class UnixSocketServer: @unchecked Sendable {
                     reason: "OK",
                     value: StopResponse(snapshot: stopped.snapshot, manifest: stopped.manifest)
                 )
+            } catch let err as CoordinatorError {
+                var errBody: [String: String] = ["error": err.localizedDescription]
+                if case .conflict(_, let activeId) = err, let activeId {
+                    errBody["activeMeetingId"] = activeId
+                }
+                writeJSONResponse(fd: fd, status: err.httpStatus, reason: "Error", body: errBody)
+            } catch {
+                writeJSONResponse(fd: fd, status: 500, reason: "Internal Server Error", body: ["error": error.localizedDescription])
+            }
+
+        case ("POST", "/v1/sessions/mic-mute"):
+            guard !request.body.isEmpty,
+                  let muteReq = try? JSONDecoder().decode(SetMicMuteRequest.self, from: request.body)
+            else {
+                writeJSONResponse(fd: fd, status: 400, reason: "Bad Request", body: ["error": "Invalid JSON body"])
+                return
+            }
+
+            do {
+                let snap = try coordinator.setMicMuted(muteReq.muted, meetingId: muteReq.meetingId)
+                writeEncodableResponse(fd: fd, status: 200, reason: "OK", value: snap)
             } catch let err as CoordinatorError {
                 var errBody: [String: String] = ["error": err.localizedDescription]
                 if case .conflict(_, let activeId) = err, let activeId {

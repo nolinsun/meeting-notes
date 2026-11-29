@@ -83,6 +83,7 @@ export interface RecorderStateSnapshot {
   inputDeviceName?: string;
   outputDeviceName?: string;
   systemAudioStatus?: "unverified" | "granted" | "silent_or_denied" | "tap_failed" | string;
+  micMuted?: boolean;
   lastError?: string;
   protocolVersion: number;
   dataDir: string;
@@ -618,6 +619,7 @@ export class RecorderDaemonClient {
     idempotencyKey?: string;
     chunkSec?: number;
     appTarget?: string;
+    micMuted?: boolean;
   }): Promise<RecorderStateSnapshot> {
     await this.ensureRunning();
     const res = await this.requestJson<RecorderStateSnapshot>(
@@ -625,6 +627,24 @@ export class RecorderDaemonClient {
       "/v1/sessions/start",
       params,
       15_000,
+    );
+    if (!isValidRecorderState(res.state)) {
+      throw new DaemonRequestError(
+        200,
+        "Recorder daemon returned incomplete or invalid session snapshot state",
+        res as unknown as Record<string, unknown>,
+      );
+    }
+    return res;
+  }
+
+  async setMicMuted(muted: boolean, meetingId?: string): Promise<RecorderStateSnapshot> {
+    await this.ensureRunning();
+    const res = await this.requestJson<RecorderStateSnapshot>(
+      "POST",
+      "/v1/sessions/mic-mute",
+      { muted, ...(meetingId ? { meetingId } : {}) },
+      10_000,
     );
     if (!isValidRecorderState(res.state)) {
       throw new DaemonRequestError(

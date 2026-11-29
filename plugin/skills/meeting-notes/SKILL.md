@@ -12,6 +12,7 @@ Follow this sequential, resumable workflow whenever asked to transcribe or summa
 1. If the user did not supply a `meetingId`, call `meeting_list({ limit: 10 })` to find the most recent meeting (or ask if ambiguous).
 2. Call `meeting_get({ meetingId })` to inspect:
    - `manifest` (`title`, `mode` (`"dual"` or `"mic"`), `appTarget`, `status`, `totalDurationSec`, `gaps`, `failedChunkCount`, `audioCleaned`)
+   - `participants` (optional authoritative list of meeting participant names/roles provided by the user)
    - `chunks` (ordered page with `id`, `absoluteAudioPath`, `fileExists`, `absoluteMicPath`, `micFileExists`, `absoluteRemotePath`, `remoteFileExists`, `absoluteTimelinePath`, `timelineFileExists`, `audioRangeSec`, `responsibleRangeSec`, `transcribed`)
    - Pagination fields: `totalChunks`, `chunkOffset`, `hasMoreChunks`, `nextChunkOffset`. Both `chunkOffset` and `nextChunkOffset` are stable 0-based indices into `manifest.chunks` (never relative to the shrinking missing list). When `hasMoreChunks === true`, call `meeting_get({ meetingId, chunkOffset: nextChunkOffset })` (optionally with `onlyMissing: true`) until `hasMoreChunks === false` so no chunk is skipped on long or resumed meetings.
    - `transcribedChunkIds`, `missingChunkIds`, `partialTranscriptPaths`, `transcriptPath`, `notesPath`
@@ -72,7 +73,8 @@ For each chunk:
 2. Read any previously completed chunk transcripts in `partialTranscriptPaths` via `read_file`.
 3. When parallel subagent batches were used, **normalize speaker names/labels across all chunk groups** (e.g., unify inconsistent `参会者 A/B` labels referring to the same person) and verify no duplicated sentences remain across chunk boundaries.
 4. If an active workspace is open, check key files/docs/symbol names when ambiguous homophones appear (e.g., project names, API endpoints, module names, team member names) and normalize technical terminology consistently across all chunks.
-5. Merge all available chunk transcripts in order into a clean, deduplicated Markdown transcript with `[MM:SS]` timestamps (and `我方` / `对方` labels for dual-track meetings), clearly inserting `[缺口说明：...]` markers where any `gaps` (`mic_*`, `system_audio_*`, `device_switched`, etc.) or missing/failed chunks occurred. Never fabricate dialogue during an uncaptured gap.
+5. **Participant Name Grounding**: If `participants` is non-empty, treat it as a high-priority name-correction lexicon: fix homophone/ASR-misheard person names to the exact spelling in `participants`, and assign accurate participant names to speaker labels and Action Item owners whenever supported by audio/context (never invent unsupported attributions).
+6. Merge all available chunk transcripts in order into a clean, deduplicated Markdown transcript with `[MM:SS]` timestamps (and `我方` / `对方` labels for dual-track meetings), clearly inserting `[缺口说明：...]` markers where any `gaps` (`mic_*`, `system_audio_*`, `device_switched`, etc.) or missing/failed chunks occurred. Never fabricate dialogue during an uncaptured gap.
 
 ## 4. Generate & Persist Structured Notes
 
@@ -93,3 +95,13 @@ Persist the final outputs in **one batched call**:
 ## 5. Present Result to User
 
 Reply concisely with the structured meeting notes and clickable `file://` links to the saved `notesPath` and `transcriptPath` (from `savedPaths`).
+
+## 6. Fast Participant-Based Refinement (Text-Only, No Audio Re-Read)
+
+When asked to refine or correct an existing meeting's transcript and/or notes using an updated `participants` list:
+
+1. Call `meeting_get({ meetingId })` to inspect `participants`, `hasFullTranscript`, `hasNotes`, `transcriptPath`, and `notesPath`.
+2. **Do NOT re-read `.m4a` audio chunks** (text-only refinement works even when raw audio has already been cleaned).
+3. Read existing `transcriptPath` (if `hasFullTranscript === true`) and `notesPath` (if `hasNotes === true`) via `read_file`.
+4. Using `participants` as the authoritative roster, fix homophone/misheard participant names, unify generic speaker labels (`对方`, `参会者 A`, etc.) where context clearly identifies the speaker, and align Action Item owners—without altering facts or inventing statements.
+5. Persist updated `fullTranscript` (if present) and `notes` (if present) in one single batched `meeting_save_result({ meetingId, kind: "bundle", ... })` call, then reply with a brief summary of name corrections and clickable links to the updated files.

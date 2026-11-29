@@ -91,6 +91,56 @@ private final class StartAttemptWaiter: @unchecked Sendable {
     }
 }
 
+/// Thread-safe soft mute gate with a short linear gain ramp (~10 ms at 16 kHz)
+/// to silence microphone samples without clicks or interrupting `DualTrackMixer` timing.
+final class MicMuteGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var targetMuted: Bool
+    private var currentGain: Float
+    private let rampStep: Float = 1.0 / 160.0
+
+    init(muted: Bool) {
+        self.targetMuted = muted
+        self.currentGain = muted ? 0.0 : 1.0
+    }
+
+    var isMuted: Bool {
+        lock.withLock { targetMuted }
+    }
+
+    func setMuted(_ muted: Bool) {
+        lock.withLock {
+            targetMuted = muted
+        }
+    }
+
+    func process(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return samples }
+        return lock.withLock {
+            let target: Float = targetMuted ? 0.0 : 1.0
+            if !targetMuted && currentGain >= 1.0 {
+                return samples
+            }
+            if targetMuted && currentGain <= 0.0 {
+                return [Float](repeating: 0.0, count: samples.count)
+            }
+
+            var out = samples
+            var gain = currentGain
+            for i in 0..<out.count {
+                if gain < target {
+                    gain = min(target, gain + rampStep)
+                } else if gain > target {
+                    gain = max(target, gain - rampStep)
+                }
+                out[i] *= gain
+            }
+            currentGain = gain
+            return out
+        }
+    }
+}
+
 final class RecorderCoordinator: @unchecked Sendable {
     let dataDir: URL
     private let defaultChunkDurationSec: Double
@@ -112,12 +162,14 @@ final class RecorderCoordinator: @unchecked Sendable {
     private var activeMic: MicCapture?
     private var activeSystemAudio: SystemAudioCapture?
     private var activeDualTapEpoch: UInt64?
+    private var activeMicMuteGate: MicMuteGate?
     private var sessionStartUptime: TimeInterval = 0
     private var meLevel: Double = 0.0
     private var remoteLevel: Double = 0.0
     private var inputDeviceName: String?
     private var outputDeviceName: String?
     private var systemAudioDegraded = false
+    private var micMuted = false
     private var activeIdempotencyKey: String?
     private var lastError: String?
     private var idempotencyMap: [String: String] = [:]
@@ -1031,8 +1083,12 @@ final class RecorderCoordinator: @unchecked Sendable {
             let mic: MicCapture
             var sysAudio: SystemAudioCapture?
             var mixer: DualTrackMixer?
+            let initialMicMuted = (mode == "dual") && (req.micMuted == true)
+            var micMuteGate: MicMuteGate?
 
             if mode == "dual" {
+                let gate = MicMuteGate(muted: initialMicMuted)
+                micMuteGate = gate
                 let dualMixer = DualTrackMixer(
                     realTimeClock: true,
                     onMixedBlock: { mix, micTrack, remoteTrack in
@@ -1047,10 +1103,11 @@ final class RecorderCoordinator: @unchecked Sendable {
 
                 mic = MicCapture(
                     onSamples: { samples, hostNs in
-                        dualMixer.appendMic(samples, hostTimeNs: hostNs)
+                        let processed = gate.process(samples)
+                        dualMixer.appendMic(processed, hostTimeNs: hostNs)
                     },
                     onLevel: { [weak self] level in
-                        self?.updateMeLevel(meetingId: meetingId, level: level)
+                        self?.updateMeLevel(meetingId: meetingId, level: gate.isMuted ? 0.0 : level)
                     },
                     onGap: { [weak self] startUp, endUp, reason in
                         self?.recordGap(meetingId: meetingId, startUptime: startUp, endUptime: endUp, reason: reason)
@@ -1131,6 +1188,8 @@ final class RecorderCoordinator: @unchecked Sendable {
                 self.activeMic = mic
                 self.activeSystemAudio = sysAudio
                 self.activeDualTapEpoch = dualTapEpoch
+                self.activeMicMuteGate = micMuteGate
+                self.micMuted = initialMicMuted
                 self.sessionStartUptime = ProcessInfo.processInfo.systemUptime
                 self.meLevel = 0.0
                 self.remoteLevel = 0.0
@@ -1372,6 +1431,28 @@ final class RecorderCoordinator: @unchecked Sendable {
         }
     }
 
+    func setMicMuted(_ muted: Bool, meetingId requestedId: String? = nil) throws -> RecorderStateSnapshot {
+        let snap: RecorderStateSnapshot = try lock.withLock {
+            guard state == "recording", let currentId = activeMeetingId else {
+                throw CoordinatorError.conflict("当前没有正在录制的会议，无法调整麦克风静音状态。", meetingId: activeMeetingId)
+            }
+            if let reqId = requestedId, !reqId.isEmpty, reqId != currentId {
+                throw CoordinatorError.conflict("目标会议 ID（\(reqId)）与当前正在录制的会议（\(currentId)）不匹配。", meetingId: currentId)
+            }
+            guard activeMode == "dual" else {
+                throw CoordinatorError.badRequest("仅双轨模式支持静音麦克风。")
+            }
+            self.micMuted = muted
+            self.activeMicMuteGate?.setMuted(muted)
+            if muted {
+                self.meLevel = 0.0
+            }
+            return buildSnapshotLocked()
+        }
+        onStateChanged?()
+        return snap
+    }
+
     func handleSystemWillSleep() {
         waitForFinalizationIfNeeded()
     }
@@ -1472,7 +1553,7 @@ final class RecorderCoordinator: @unchecked Sendable {
     private func updateMeLevel(meetingId: String, level: Double) {
         lock.withLock {
             if activeMeetingId == meetingId {
-                meLevel = level
+                meLevel = micMuted ? 0.0 : level
             }
         }
     }
@@ -1583,9 +1664,11 @@ final class RecorderCoordinator: @unchecked Sendable {
         activeMic = nil
         activeSystemAudio = nil
         activeDualTapEpoch = nil
+        activeMicMuteGate = nil
         sessionStartUptime = 0
         meLevel = 0.0
         remoteLevel = 0.0
+        micMuted = false
         systemAudioDegraded = false
         activeIdempotencyKey = nil
         lastError = errorMsg
@@ -1621,6 +1704,7 @@ final class RecorderCoordinator: @unchecked Sendable {
             inputDeviceName: deviceName,
             outputDeviceName: outDevName,
             systemAudioStatus: PermissionChecker.systemAudioStatus(),
+            micMuted: micMuted,
             lastError: lastError,
             protocolVersion: 1,
             dataDir: dataDir.path
@@ -3963,5 +4047,153 @@ final class RecorderCoordinator: @unchecked Sendable {
         }
 
         try? fm.removeItem(at: testRoot)
+    }
+
+    static func runMicMuteSelfTest() throws {
+        // 1. Verify MicMuteGate ramp behavior and exact zero output when muted.
+        let gate = MicMuteGate(muted: false)
+        let input = [Float](repeating: 0.5, count: 320)
+        let passthrough = gate.process(input)
+        guard passthrough == input else {
+            throw NSError(domain: "MicMuteSelfTest", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unmuted MicMuteGate modified input samples"])
+        }
+
+        gate.setMuted(true)
+        let fadeOut = gate.process(input)
+        guard fadeOut.count == 320,
+              fadeOut[0] < 0.5,
+              fadeOut[0] > 0.49,
+              abs(fadeOut[159]) < 0.001,
+              fadeOut[160..<320].allSatisfy({ $0 == 0.0 })
+        else {
+            throw NSError(domain: "MicMuteSelfTest", code: -2, userInfo: [NSLocalizedDescriptionKey: "MicMuteGate fade-out ramp did not settle to zero"])
+        }
+
+        let steadyMuted = gate.process(input)
+        guard steadyMuted.allSatisfy({ $0 == 0.0 }) else {
+            throw NSError(domain: "MicMuteSelfTest", code: -3, userInfo: [NSLocalizedDescriptionKey: "Steady muted MicMuteGate emitted non-zero samples"])
+        }
+
+        gate.setMuted(false)
+        let fadeIn = gate.process(input)
+        guard fadeIn[0] > 0.0,
+              fadeIn[0] < 0.01,
+              abs(fadeIn[159] - 0.5) < 0.001,
+              fadeIn[160..<320].allSatisfy({ $0 == 0.5 })
+        else {
+            throw NSError(domain: "MicMuteSelfTest", code: -4, userInfo: [NSLocalizedDescriptionKey: "MicMuteGate fade-in ramp did not restore unity gain"])
+        }
+
+        // 2. Verify muted mic + active remote through DualTrackMixer + SpeakerWindowAccumulator
+        // preserves sync with zero mic bleed and classifies spoken remote audio cleanly as "remote".
+        final class DualBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var mix: [Float] = []
+            var mic: [Float] = []
+            var remote: [Float] = []
+            var gaps: [String] = []
+            func append(mix mx: [Float], mic m: [Float], remote r: [Float]) {
+                lock.withLock {
+                    mix.append(contentsOf: mx)
+                    mic.append(contentsOf: m)
+                    remote.append(contentsOf: r)
+                }
+            }
+            func addGap(_ reason: String) {
+                lock.withLock { gaps.append(reason) }
+            }
+            func all() -> ([Float], [Float], [Float], [String]) { lock.withLock { (mix, mic, remote, gaps) } }
+        }
+
+        let mutedGate = MicMuteGate(muted: true)
+        let box = DualBox()
+        let mixer = DualTrackMixer(
+            realTimeClock: false,
+            onMixedBlock: { mx, m, r in
+                box.append(mix: mx, mic: m, remote: r)
+            },
+            onDriftGap: { _, _, reason in
+                box.addGap(reason)
+            }
+        )
+        mixer.start()
+
+        let sr = Double(ChunkWriter.sampleRate)
+        let totalSamples = 8000 // 500 ms
+        let t0Ns: UInt64 = 20_000_000_000
+        for offset in stride(from: 0, to: totalSamples, by: 640) {
+            let count = min(640, totalSamples - offset)
+            var micRaw = [Float](repeating: 0, count: count)
+            var remRaw = [Float](repeating: 0, count: count)
+            for j in 0..<count {
+                let t = Double(offset + j) / sr
+                micRaw[j] = 0.6 * Float(sin(2.0 * .pi * 440.0 * t))
+                remRaw[j] = 0.25 * Float(sin(2.0 * .pi * 660.0 * t))
+            }
+            let ts = t0Ns + UInt64((Double(offset) / sr) * 1_000_000_000.0)
+            mixer.appendMic(mutedGate.process(micRaw), hostTimeNs: ts)
+            mixer.appendRemote(remRaw, hostTimeNs: ts)
+        }
+        mixer.finish()
+
+        let (outMix, outMic, outRem, driftGaps) = box.all()
+        guard driftGaps.isEmpty,
+              outMix.count == totalSamples,
+              outMic.allSatisfy({ $0 == 0.0 })
+        else {
+            throw NSError(domain: "MicMuteSelfTest", code: -5, userInfo: [NSLocalizedDescriptionKey: "Muted DualTrackMixer produced non-zero mic or drift gaps"])
+        }
+        for i in 0..<totalSamples {
+            if abs(outMix[i] - outRem[i]) > 1e-5 {
+                throw NSError(domain: "MicMuteSelfTest", code: -6, userInfo: [NSLocalizedDescriptionKey: "Muted mix diverged from remote track at sample \(i)"])
+            }
+        }
+
+        let acc = SpeakerWindowAccumulator()
+        acc.reset(chunkAudioStartSample: 0)
+        acc.append(mic: outMic, remote: outRem)
+        let windows = acc.finishChunkWindows()
+        let timeline = SpeakerTimelineBuilder.buildChunkTimeline(
+            chunkId: "chunk_001",
+            chunkIndex: 1,
+            audioRangeSec: [0.0, 0.5],
+            responsibleRangeSec: [0.0, 0.5],
+            windows: windows
+        )
+        let segs = timeline.segments
+        guard !segs.isEmpty, segs.allSatisfy({ $0.speaker == "remote" }) else {
+            throw NSError(domain: "MicMuteSelfTest", code: -7, userInfo: [NSLocalizedDescriptionKey: "Muted dual segments were not all labeled 'remote': \(segs)"])
+        }
+
+        // 3. Verify RecorderCoordinator.setMicMuted validation and snapshot state updates.
+        let coord = RecorderCoordinator(dataDir: FileManager.default.temporaryDirectory.appendingPathComponent("mic_mute_coord_\(UUID().uuidString)"))
+        let testGate = MicMuteGate(muted: false)
+        coord.lock.withLock {
+            coord.state = "recording"
+            coord.activeMeetingId = "mtg_mute_test"
+            coord.activeMode = "dual"
+            coord.activeMicMuteGate = testGate
+            coord.meLevel = 0.42
+        }
+        let mutedSnap = try coord.setMicMuted(true, meetingId: "mtg_mute_test")
+        guard mutedSnap.micMuted, mutedSnap.meLevel == 0.0, testGate.isMuted else {
+            throw NSError(domain: "MicMuteSelfTest", code: -8, userInfo: [NSLocalizedDescriptionKey: "Coordinator failed to mute mic in snapshot/gate"])
+        }
+        let unmutedSnap = try coord.setMicMuted(false, meetingId: "mtg_mute_test")
+        guard !unmutedSnap.micMuted, !testGate.isMuted else {
+            throw NSError(domain: "MicMuteSelfTest", code: -9, userInfo: [NSLocalizedDescriptionKey: "Coordinator failed to unmute mic"])
+        }
+        coord.lock.withLock {
+            coord.activeMode = "mic"
+        }
+        var micModeBlocked = false
+        do {
+            _ = try coord.setMicMuted(true, meetingId: "mtg_mute_test")
+        } catch {
+            micModeBlocked = true
+        }
+        guard micModeBlocked else {
+            throw NSError(domain: "MicMuteSelfTest", code: -10, userInfo: [NSLocalizedDescriptionKey: "Coordinator allowed setMicMuted in mic-only mode"])
+        }
     }
 }

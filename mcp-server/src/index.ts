@@ -80,7 +80,7 @@ async function assertMeetingSafeToMutate(
   daemon: RecorderDaemonClient,
   store: MeetingStore,
   meetingId: string,
-  action: "rename" | "cleanup" | "delete",
+  action: "rename" | "edit_text" | "cleanup" | "delete",
 ): Promise<void> {
   const probe = await daemon.probeStatus();
   if (probe.kind === "unknown") {
@@ -98,7 +98,10 @@ async function assertMeetingSafeToMutate(
   }
 
   if (action !== "rename" && store.isTranscribing(meetingId)) {
-    throw new Error(`会议 ${meetingId} 当前正在进行转写，禁止删除或清理原音频`);
+    throw new Error(`会议 ${meetingId} 当前正在进行转写，禁止并发修改`);
+  }
+  if (action === "edit_text" && store.listActiveNotesJobIds().includes(meetingId)) {
+    throw new Error(`会议 ${meetingId} 当前正在后台生成纪要，请等待完成后再编辑`);
   }
 }
 
@@ -231,6 +234,15 @@ async function main() {
           .describe("Recording mode: 'mic' (mic-only) or 'dual' (dual-track: global system audio + mic)"),
         title: wellFormedTitleSchema.optional().describe("Optional meeting title (max 500 characters)"),
         idempotencyKey: z.string().optional().describe("Optional idempotency key to prevent duplicate sessions"),
+        micMuted: z
+          .boolean()
+          .optional()
+          .describe("Optional (dual mode only): mute microphone audio while continuing to capture system audio"),
+        participants: z
+          .array(z.string().max(100))
+          .max(100)
+          .optional()
+          .describe("Optional list of meeting participant names (used as a name-correction lexicon when generating notes)"),
       },
     },
     async (args) => {
@@ -242,8 +254,24 @@ async function main() {
           appTarget: mode === "dual" ? "all_system" : "mic_only",
           title: args.title,
           idempotencyKey: args.idempotencyKey,
+          ...(mode === "dual" && args.micMuted !== undefined ? { micMuted: args.micMuted } : {}),
         });
-        return jsonResult({ snapshot });
+        let participants: string[] | undefined;
+        let rememberedParticipants: string[] | undefined;
+        if (args.participants && args.participants.length > 0 && snapshot.meetingId) {
+          try {
+            const res = store.setParticipants(snapshot.meetingId, args.participants);
+            participants = res.participants;
+            rememberedParticipants = res.rememberedParticipants;
+          } catch {
+            // Best-effort participants save must not fail an active recording session.
+          }
+        }
+        return jsonResult({
+          snapshot,
+          ...(participants ? { participants } : {}),
+          ...(rememberedParticipants ? { rememberedParticipants } : {}),
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -322,7 +350,7 @@ async function main() {
     {
       title: "Get Meeting Chunks & Progress",
       description:
-        "Get meeting manifest, absolute audio chunk paths (absoluteAudioPath plus dual-track absoluteMicPath, absoluteRemotePath, and speaker timeline absoluteTimelinePath) for read_file, completed/missing chunk IDs, pagination fields (totalChunks, hasMoreChunks, nextChunkOffset), and transcript/notes file paths.",
+        "Get meeting manifest, participants list, absolute audio chunk paths (absoluteAudioPath plus dual-track absoluteMicPath, absoluteRemotePath, and speaker timeline absoluteTimelinePath) for read_file, completed/missing chunk IDs, pagination fields (totalChunks, hasMoreChunks, nextChunkOffset), and transcript/notes file paths.",
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -811,6 +839,75 @@ async function main() {
   );
 
   server.registerTool(
+    "app_set_participants",
+    {
+      title: "UI管理参会人员",
+      description: "UI-only helper to save meeting participant names and update auto-remembered history.",
+      inputSchema: {
+        meetingId: z.string(),
+        participants: z.array(z.string().max(100)).max(100),
+      },
+      _meta: {
+        ui: { visibility: ["app"] },
+      },
+    },
+    async ({ meetingId, participants }) => {
+      try {
+        const res = store.setParticipants(meetingId, participants);
+        return jsonResult(
+          res,
+          `Saved ${res.participants.length} participant(s) for ${meetingId}`,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_save_meeting_text",
+    {
+      title: "UI保存会议纪要或逐字稿编辑",
+      description:
+        "UI-only helper to save edited meeting notes or transcript Markdown (with optional find/replace sync into transcript).",
+      inputSchema: {
+        meetingId: z.string(),
+        kind: z.enum(["notes", "transcript"]),
+        content: z.string(),
+        syncReplacements: z
+          .array(
+            z.object({
+              find: z.string().min(1).max(500),
+              replace: z.string().max(500),
+            }),
+          )
+          .max(50)
+          .optional(),
+      },
+      _meta: {
+        ui: { visibility: ["app"] },
+      },
+    },
+    async (args) => {
+      try {
+        await assertMeetingSafeToMutate(daemon, store, args.meetingId, "edit_text");
+        const res = store.editMeetingText({
+          meetingId: args.meetingId,
+          kind: args.kind,
+          content: args.content,
+          syncReplacements: args.syncReplacements,
+        });
+        return jsonResult(
+          res,
+          `Saved ${res.kind} for ${args.meetingId} (siblingReplacements=${res.siblingReplacementsCount})`,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "app_cleanup_audio",
     {
       title: "UI清理原始音频",
@@ -956,6 +1053,29 @@ async function main() {
           },
           `Local recorder ready (nativeAddon=${runtimeStatus.nativeAddonLoaded}, daemonRunning=${daemonRunning}).`,
         );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_set_mic_mute",
+    {
+      title: "Toggle Dual-Track Mic Mute",
+      description: "UI-only helper to mute or unmute microphone audio during an active dual-track recording.",
+      inputSchema: {
+        muted: z.boolean(),
+        meetingId: z.string().optional(),
+      },
+      _meta: {
+        ui: { visibility: ["app"] },
+      },
+    },
+    async (args) => {
+      try {
+        const snapshot = await daemon.setMicMuted(args.muted, args.meetingId);
+        return jsonResult({ snapshot }, `micMuted=${Boolean(snapshot.micMuted)}`);
       } catch (err) {
         return errorResult(err);
       }

@@ -106,6 +106,7 @@ struct RecorderStateSnapshot: Codable, Sendable {
     let inputDeviceName: String?
     let outputDeviceName: String?
     let systemAudioStatus: String
+    let micMuted: Bool
     let lastError: String?
     let protocolVersion: Int
     let dataDir: String
@@ -125,6 +126,7 @@ struct RecorderStateSnapshot: Codable, Sendable {
         case inputDeviceName
         case outputDeviceName
         case systemAudioStatus
+        case micMuted
         case lastError
         case protocolVersion
         case dataDir
@@ -145,6 +147,7 @@ struct RecorderStateSnapshot: Codable, Sendable {
         inputDeviceName: String?,
         outputDeviceName: String?,
         systemAudioStatus: String,
+        micMuted: Bool = false,
         lastError: String?,
         protocolVersion: Int,
         dataDir: String
@@ -163,6 +166,7 @@ struct RecorderStateSnapshot: Codable, Sendable {
         self.inputDeviceName = inputDeviceName
         self.outputDeviceName = outputDeviceName
         self.systemAudioStatus = systemAudioStatus
+        self.micMuted = micMuted
         self.lastError = lastError
         self.protocolVersion = protocolVersion
         self.dataDir = dataDir
@@ -184,6 +188,7 @@ struct RecorderStateSnapshot: Codable, Sendable {
         inputDeviceName = try c.decodeIfPresent(String.self, forKey: .inputDeviceName)
         outputDeviceName = try c.decodeIfPresent(String.self, forKey: .outputDeviceName)
         systemAudioStatus = try c.decodeIfPresent(String.self, forKey: .systemAudioStatus) ?? "unverified"
+        micMuted = try c.decodeIfPresent(Bool.self, forKey: .micMuted) ?? false
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 1
         dataDir = try c.decode(String.self, forKey: .dataDir)
@@ -277,9 +282,31 @@ struct StartSessionRequest: Codable, Sendable {
     let idempotencyKey: String?
     let chunkSec: Double?
     let appTarget: String?
+    let micMuted: Bool?
+
+    init(
+        mode: String?,
+        title: String?,
+        idempotencyKey: String?,
+        chunkSec: Double?,
+        appTarget: String?,
+        micMuted: Bool? = nil
+    ) {
+        self.mode = mode
+        self.title = title
+        self.idempotencyKey = idempotencyKey
+        self.chunkSec = chunkSec
+        self.appTarget = appTarget
+        self.micMuted = micMuted
+    }
 }
 
 struct StopSessionRequest: Codable, Sendable {
+    let meetingId: String?
+}
+
+struct SetMicMuteRequest: Codable, Sendable {
+    let muted: Bool
     let meetingId: String?
 }
 

@@ -42,6 +42,14 @@ export interface UiStrings {
   committedChunks: (n: number) => string;
   speakerMeMic: string;
   speakerRemoteSys: string;
+  dualMicToggleLabel: string;
+  dualMicActiveHint: string;
+  dualMicMutedHint: string;
+  muteMicBtn: string;
+  unmuteMicBtn: string;
+  micMutedPill: string;
+  micMutedToast: string;
+  micUnmutedToast: string;
   liveHint: string;
   permAudioTitle: string;
   checkAudioPerm: string;
@@ -144,6 +152,33 @@ export interface UiStrings {
   copyAgain: string;
   generateInCurrentChat: string;
   copiedPromptToast: string;
+  participantsLabel: string;
+  participantsPlaceholder: string;
+  addParticipantBtn: string;
+  editParticipantsBtn: string;
+  participantsEmpty: string;
+  participantsSavedToast: string;
+  participantsSavedRefineHint: string;
+  refineByParticipantsBtn: string;
+  copyRefinePromptBtn: string;
+  removeParticipantAria: (name: string) => string;
+  editDocBtn: string;
+  editDocTruncatedTitle: string;
+  editorWriteTab: string;
+  editorPreviewTab: string;
+  editorPlaceholder: string;
+  findPlaceholder: string;
+  replacePlaceholder: string;
+  replaceAllBtn: string;
+  syncTranscriptLabel: string;
+  pendingTranscriptReplacements: (n: number) => string;
+  replacedCountToast: (n: number) => string;
+  noMatchesToast: string;
+  docSavedToast: string;
+  docSavedSyncedToast: (n: number) => string;
+  discardChangesBtn: string;
+  keepEditingBtn: string;
+  unsavedChangesHint: string;
   globalViewBannerTitle: string;
   globalViewBannerDesc: string;
   btnCopyPrompt: string;
@@ -244,6 +279,14 @@ const EN: UiStrings = {
   committedChunks: (n) => `${n} chunk${n === 1 ? "" : "s"} committed (~5 min/chunk)`,
   speakerMeMic: "Me (Microphone)",
   speakerRemoteSys: "Remote (System Audio)",
+  dualMicToggleLabel: "Microphone Track",
+  dualMicActiveHint: "Capture your mic + system audio",
+  dualMicMutedHint: "Mic muted · system audio only",
+  muteMicBtn: "Mute Mic",
+  unmuteMicBtn: "Unmute Mic",
+  micMutedPill: "Muted",
+  micMutedToast: "Microphone muted (system audio continues)",
+  micUnmutedToast: "Microphone unmuted",
   liveHint:
     "Recording runs independently in the background—switch conversations freely. Click \"Generate Notes\" to transcribe in a dedicated session.",
   permAudioTitle: "Audio Permissions & Devices",
@@ -359,6 +402,33 @@ const EN: UiStrings = {
   copyAgain: "Copy Again",
   generateInCurrentChat: "Generate in Current Chat",
   copiedPromptToast: "Cannot start new session directly; prompt copied",
+  participantsLabel: "Participants",
+  participantsPlaceholder: "Add participant names (comma-separated, e.g. Alice, Bob)",
+  addParticipantBtn: "Add",
+  editParticipantsBtn: "Edit",
+  participantsEmpty: "None (add names to improve accuracy)",
+  participantsSavedToast: "Participants updated",
+  participantsSavedRefineHint: "Participants saved. Click \"Refine by Participants\" to fix names quickly.",
+  refineByParticipantsBtn: "Refine by Participants",
+  copyRefinePromptBtn: "Copy Refine Prompt",
+  removeParticipantAria: (name) => `Remove ${name}`,
+  editDocBtn: "Edit",
+  editDocTruncatedTitle: "File too large to edit inline (>180 KB truncated); edit the local .md file directly",
+  editorWriteTab: "Write",
+  editorPreviewTab: "Preview",
+  editorPlaceholder: "Edit Markdown content...",
+  findPlaceholder: "Find text (e.g. wrong name)",
+  replacePlaceholder: "Replace with",
+  replaceAllBtn: "Replace All",
+  syncTranscriptLabel: "Also replace in transcript",
+  pendingTranscriptReplacements: (n) => `${n} transcript sync replacement${n === 1 ? "" : "s"} queued`,
+  replacedCountToast: (n) => `Replaced ${n} occurrence${n === 1 ? "" : "s"}`,
+  noMatchesToast: "No matches found",
+  docSavedToast: "Changes saved",
+  docSavedSyncedToast: (n) => `Saved notes & updated ${n} match${n === 1 ? "" : "es"} in transcript`,
+  discardChangesBtn: "Discard Changes",
+  keepEditingBtn: "Keep Editing",
+  unsavedChangesHint: "You have unsaved edits",
   globalViewBannerTitle: "Global View (Copy-Only for Notes)",
   globalViewBannerDesc:
     "This left-sidebar view is not attached to a conversation, so one-click session launch is unavailable. To generate notes directly, open Meeting Notes from a conversation's right side pane (\"+\" → Meeting Notes), or click \"Copy Prompt\" and paste into any chat.",
@@ -427,8 +497,25 @@ const EN: UiStrings = {
         return "System audio tap failed";
       case "system_audio_reconnecting":
         return "System audio reconnecting";
+      case "output_device_changed":
       case "system_audio_device_changed":
         return "Output device changed";
+      case "system_audio_format_changed":
+        return "System audio format changed";
+      case "system_audio_stalled":
+        return "System audio briefly stalled";
+      case "system_audio_lost":
+        return "System audio lost";
+      case "system_audio_unrecovered":
+        return "System audio interrupted";
+      case "system_audio_queue_overflow":
+      case "audio_queue_overflow":
+        return "Audio buffer overflow";
+      case "mic_gap_advanced":
+      case "remote_gap_advanced":
+      case "mic_drift_trimmed":
+      case "remote_drift_trimmed":
+        return "Dual-track clock resynced";
       case "system_audio_silent":
         return "System audio silent";
       default:
@@ -482,6 +569,14 @@ const ZH: UiStrings = {
   committedChunks: (n) => `已提交 ${n} 个切片（~5 分钟/片）`,
   speakerMeMic: "我方（麦克风）",
   speakerRemoteSys: "对方（系统音频）",
+  dualMicToggleLabel: "麦克风音轨",
+  dualMicActiveHint: "同时录制麦克风与系统声音",
+  dualMicMutedHint: "麦克风已静音 · 仅录系统声音",
+  muteMicBtn: "静音麦克风",
+  unmuteMicBtn: "取消静音",
+  micMutedPill: "已静音",
+  micMutedToast: "已静音麦克风（系统声音继续录制）",
+  micUnmutedToast: "已取消麦克风静音",
   liveHint:
     "录音在后台独立运行，可随时继续或切换其他 Antigravity 会话；点击「生成纪要」会自动在新独立会话中转写汇总。",
   permAudioTitle: "音频权限与设备",
@@ -595,6 +690,33 @@ const ZH: UiStrings = {
   copyAgain: "再次复制",
   generateInCurrentChat: "改在当前对话生成",
   copiedPromptToast: "暂无法直连新会话，已自动复制生成指令",
+  participantsLabel: "参会人员",
+  participantsPlaceholder: "输入参会人姓名（支持逗号分隔，如：张三, 李四）",
+  addParticipantBtn: "添加",
+  editParticipantsBtn: "编辑",
+  participantsEmpty: "未设置（添加后可修正人名）",
+  participantsSavedToast: "参会人员已更新",
+  participantsSavedRefineHint: "参会人员已保存，可点击「按参会人修正纪要」快速校正姓名。",
+  refineByParticipantsBtn: "按参会人修正纪要",
+  copyRefinePromptBtn: "复制修正指令",
+  removeParticipantAria: (name) => `移除 ${name}`,
+  editDocBtn: "编辑",
+  editDocTruncatedTitle: "文档过大已截断（超过 180 KB），暂不支持面板内编辑，请直接修改本地 .md 文件",
+  editorWriteTab: "编辑",
+  editorPreviewTab: "预览",
+  editorPlaceholder: "编辑 Markdown 正文...",
+  findPlaceholder: "查找文本（如误听姓名）",
+  replacePlaceholder: "替换为",
+  replaceAllBtn: "全部替换",
+  syncTranscriptLabel: "保存时同步替换逐字稿",
+  pendingTranscriptReplacements: (n) => `已记录 ${n} 项将同步替换到逐字稿`,
+  replacedCountToast: (n) => `已替换 ${n} 处`,
+  noMatchesToast: "未找到匹配文本",
+  docSavedToast: "修改已保存",
+  docSavedSyncedToast: (n) => `已保存纪要并同步更新逐字稿 ${n} 处`,
+  discardChangesBtn: "放弃修改",
+  keepEditingBtn: "继续编辑",
+  unsavedChangesHint: "有未保存的编辑内容",
   globalViewBannerTitle: "全局视图（仅支持复制指令）",
   globalViewBannerDesc:
     "当前从左侧边栏打开的全局视图未绑定对话，无法直接拉起生成会话。如需一键生成纪要，请从任意对话右侧边栏「+ → Meeting Notes」打开；也可点击「复制生成指令」粘贴到任意对话。",
@@ -661,8 +783,25 @@ const ZH: UiStrings = {
         return "系统音频捕获失败";
       case "system_audio_reconnecting":
         return "系统音频重连";
+      case "output_device_changed":
       case "system_audio_device_changed":
         return "系统输出设备切换";
+      case "system_audio_format_changed":
+        return "系统音频格式/采样率切换";
+      case "system_audio_stalled":
+        return "系统音频短暂中断";
+      case "system_audio_lost":
+        return "系统音频连接中断";
+      case "system_audio_unrecovered":
+        return "系统音频未恢复";
+      case "system_audio_queue_overflow":
+      case "audio_queue_overflow":
+        return "音频缓冲溢出";
+      case "mic_gap_advanced":
+      case "remote_gap_advanced":
+      case "mic_drift_trimmed":
+      case "remote_drift_trimmed":
+        return "双轨时钟重新对齐";
       case "system_audio_silent":
         return "系统音频无信号";
       default:
