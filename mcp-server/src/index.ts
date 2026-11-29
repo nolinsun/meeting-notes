@@ -119,7 +119,7 @@ async function main() {
 
   const server = new McpServer({
     name: "meeting-notes",
-    version: "0.4.0",
+    version: "0.5.0",
   });
 
   registerAppResource(

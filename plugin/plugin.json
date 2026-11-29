@@ -1,8 +1,8 @@
 {
   "name": "meeting-notes",
   "displayName": "Meeting Notes",
-  "version": "0.4.0",
-  "description": "Local macOS meeting recorder and structured Markdown notes plugin: dual-track system audio + microphone capture (Zoom, Meet, Teams, Feishu, browsers), background recording across sessions, one-click local Swift setup, bilingual EN/中文 UI, and resumable AI transcription.",
+  "version": "0.5.0",
+  "description": "Local macOS meeting recorder and structured Markdown notes plugin: dual-track system audio + mic capture with soft mute and headphone/Bluetooth recovery, participant name grounding & fast refinement, inline notes editing with Find & Replace, one-click local Swift setup, and bilingual EN/中文 UI.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "nolinsun",

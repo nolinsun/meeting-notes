@@ -214,7 +214,7 @@ final class UnixSocketServer: @unchecked Sendable {
             let health = HealthResponse(
                 ok: true,
                 protocolVersion: 1,
-                appVersion: "0.4.0",
+                appVersion: "0.5.0",
                 pid: ProcessInfo.processInfo.processIdentifier,
                 dataDir: coordinator.dataDir.path,
                 state: snap.state,

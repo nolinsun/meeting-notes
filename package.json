@@ -1,6 +1,6 @@
 {
   "name": "meeting-notes",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Local macOS-only meeting recorder (with cross-platform history browsing) and Markdown notes plugin for Antigravity",
   "license": "MIT",
   "repository": {

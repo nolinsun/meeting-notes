@@ -9,7 +9,7 @@ import { configureNativeSearchDirs, safeOpenat } from "./native.js";
 
 const execFileAsync = promisify(execFile);
 
-export const RUNTIME_APP_VERSION = "0.4.0";
+export const RUNTIME_APP_VERSION = "0.5.0";
 const BUNDLE_ID = "io.github.nolinsun.meeting-recorder";
 
 export interface RuntimeStatus {

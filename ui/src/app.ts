@@ -192,7 +192,7 @@ interface AppState {
   toastText: string | null;
 }
 
-const app = new App({ name: "meeting-notes", version: "0.4.0" }, {});
+const app = new App({ name: "meeting-notes", version: "0.5.0" }, {});
 
 const state: AppState = {
   tab: "live",

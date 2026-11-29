@@ -110,7 +110,7 @@ meeting-notes/
 │   ├── src/                   # app.ts、i18n.ts (EN/中)、markdown.ts、styles.css
 │   └── scripts/               # build-ui.mjs 与 test-markdown.mjs
 ├── plugin/                    # Antigravity 插件 Manifest、Skill、可执行脚本与随附源码
-│   ├── plugin.json            # name: "meeting-notes", displayName: "Meeting Notes", v0.4.0
+│   ├── plugin.json            # name: "meeting-notes", displayName: "Meeting Notes", v0.5.0
 │   ├── mcp_config.json        # 启动 ${PLUGIN_ROOT}/scripts/meeting-mcp-server.mjs
 │   ├── README.md              # Marketplace 英文说明文档
 │   ├── assets/logo.svg        # 插件图标

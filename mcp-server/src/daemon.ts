@@ -429,7 +429,7 @@ export class RecorderDaemonClient {
     if (!expected) {
       return false;
     }
-    return health.appVersion !== "0.4.0" || health.binaryId !== expected;
+    return health.appVersion !== "0.5.0" || health.binaryId !== expected;
   }
 
   private async quitIfIdleAndWait(): Promise<boolean> {
