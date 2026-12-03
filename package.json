@@ -11,7 +11,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node ui/scripts/test-markdown.mjs && node mcp-server/scripts/test-native-fallback.mjs",
+    "test": "node ui/scripts/test-markdown.mjs && node mcp-server/scripts/test-native-fallback.mjs && node mcp-server/tests/mcp-tools.test.mjs",
     "build:ui": "node ui/scripts/build-ui.mjs",
     "build:server": "esbuild mcp-server/src/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=plugin/scripts/meeting-mcp-server.mjs --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\" && chmod +x plugin/scripts/meeting-mcp-server.mjs",
     "sync:sources": "node scripts/sync-plugin-sources.mjs",
@@ -24,7 +24,7 @@
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.24.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

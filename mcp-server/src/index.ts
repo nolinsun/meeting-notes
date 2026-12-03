@@ -117,10 +117,13 @@ async function main() {
   const daemon = new RecorderDaemonClient(config);
   let lastRetentionSweepAt = 0;
 
-  const server = new McpServer({
-    name: "meeting-notes",
-    version: "0.5.0",
-  });
+  const server = new McpServer(
+    {
+      name: "meeting-notes",
+      version: "0.5.0",
+    },
+    { maxToolInputElements: 1000 },
+  );
 
   registerAppResource(
     server,
@@ -169,6 +172,7 @@ async function main() {
         "Open the Meeting Notes side pane or full-page view (live macOS recorder and meeting history). All arguments are optional.",
       annotations: {
         readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
@@ -329,9 +333,11 @@ async function main() {
       description: "Query live recorder state, elapsed duration, audio levels, and committed chunks.",
       annotations: {
         readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
+      inputSchema: {},
     },
     async () => {
       try {
@@ -353,6 +359,7 @@ async function main() {
         "Get meeting manifest, participants list, absolute audio chunk paths (absoluteAudioPath plus dual-track absoluteMicPath, absoluteRemotePath, and speaker timeline absoluteTimelinePath) for read_file, completed/missing chunk IDs, pagination fields (totalChunks, hasMoreChunks, nextChunkOffset), and transcript/notes file paths.",
       annotations: {
         readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
@@ -394,6 +401,7 @@ async function main() {
       description: "List recorded meetings ordered newest-first with transcription and notes status.",
       annotations: {
         readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
@@ -419,6 +427,7 @@ async function main() {
       description: "Search across meeting titles, notes, and transcripts by keyword.",
       annotations: {
         readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
@@ -638,6 +647,12 @@ async function main() {
     {
       title: "轮询实时录制状态",
       description: "UI-only live state polling for recorder status, permissions, and recent meetings.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         autoLaunch: z.boolean().optional().describe("Only true when user explicitly opens/retries live recorder"),
         selectedMeetingId: z
@@ -745,6 +760,12 @@ async function main() {
     {
       title: "请求录音权限",
       description: "UI-only helper to request microphone permission or open macOS Privacy settings.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         kind: z.enum(["mic", "systemAudio"]).optional(),
         openSettings: z.boolean().optional(),
@@ -788,6 +809,12 @@ async function main() {
     {
       title: "UI读取会议详情",
       description: "UI-only helper returning meeting notes, transcript, and audio cleanup metadata.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         meetingId: z.string(),
       },
@@ -813,6 +840,12 @@ async function main() {
     {
       title: "UI重命名会议",
       description: "UI-only helper to update a meeting title.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         meetingId: z.string(),
         title: wellFormedNonEmptyTitleSchema,
@@ -843,6 +876,12 @@ async function main() {
     {
       title: "UI管理参会人员",
       description: "UI-only helper to save meeting participant names and update auto-remembered history.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         meetingId: z.string(),
         participants: z.array(z.string().max(100)).max(100),
@@ -870,6 +909,12 @@ async function main() {
       title: "UI保存会议纪要或逐字稿编辑",
       description:
         "UI-only helper to save edited meeting notes or transcript Markdown (with optional find/replace sync into transcript).",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       inputSchema: {
         meetingId: z.string(),
         kind: z.enum(["notes", "transcript"]),
@@ -912,6 +957,12 @@ async function main() {
     {
       title: "UI清理原始音频",
       description: "UI-only helper to delete raw .m4a chunks while keeping notes and transcripts.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         meetingId: z.string(),
       },
@@ -935,6 +986,12 @@ async function main() {
     {
       title: "UI删除会议记录",
       description: "UI-only helper to delete an entire meeting folder.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         meetingId: z.string(),
       },
@@ -964,6 +1021,12 @@ async function main() {
       title: "Update Plugin Settings",
       description:
         "UI-only helper to configure audio retention policy or UI language and optionally sweep completed meetings.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         audioRetentionPolicy: z.enum(["manual", "after_notes", "days_7"]).optional(),
         uiLanguage: z.enum(["en", "zh"]).optional(),
@@ -1024,6 +1087,12 @@ async function main() {
     {
       title: "Initialize Local Recorder",
       description: "UI-only helper to compile and sign MeetingRecorder.app locally on macOS.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {},
       _meta: {
         ui: { visibility: ["app"] },
@@ -1064,6 +1133,12 @@ async function main() {
     {
       title: "Toggle Dual-Track Mic Mute",
       description: "UI-only helper to mute or unmute microphone audio during an active dual-track recording.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: {
         muted: z.boolean(),
         meetingId: z.string().optional(),
@@ -1087,6 +1162,12 @@ async function main() {
     {
       title: "纪要生成任务状态管理",
       description: "UI-only helper to claim or release a single-flight notes generation job across panel views.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       inputSchema: {
         action: z.enum(["claim", "release"]),
         meetingId: z.string(),
